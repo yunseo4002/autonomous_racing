@@ -45,7 +45,18 @@
 
 ---
 
-## 2. 처음 한 번만: git 계정 설정
+## 2. 저장소 구조와 시작하기
+
+### 2-1. baseline = 배포된 원본
+- 저장소의 **첫 race_stack 커밋은 강사 배포 이미지 `misys:forza_full`의 원본 그대로**이며, `baseline` 태그가 달려 있습니다.
+- **팀의 작업(기여도)은 `baseline` 이후 커밋**입니다. baseline 커밋은 누구의 기여도도 아닙니다. (README·발표 자료에도 이 사실을 명시)
+- ⚠️ **`baseline` 태그는 절대 삭제하거나 옮기지 마세요.** "[변경 사항들]"과 설치 스크립트가 전부 이 태그를 기준으로 만들어집니다.
+
+```bash
+git checkout baseline   # 원본 상태 보기 (다 보고 나면 git checkout main)
+```
+
+### 2-2. 처음 한 번만: git 계정 설정
 
 자기 PC(또는 자기가 쓰는 컨테이너)에서 실행하세요. 이메일은 **GitHub 계정 이메일**과 맞추면 GitHub에서도 작성자가 제대로 표시됩니다.
 
@@ -58,7 +69,26 @@ git config --global user.name
 git config --global user.email
 ```
 
+### 2-3. 처음 한 번만: 내 컨테이너에 저장소 받기
+`misys:forza_full` 컨테이너 안의 **기존 race_stack 폴더를 저장소로 교체**합니다.
+
+```bash
+cd ~/forza_ws
+mv race_stack race_stack_orig          # 기존 원본은 백업
+git clone https://github.com/yunseo4002/autonomous_racing.git race_stack
+# 이후 평소처럼 워크스페이스에서 colcon build
+```
+
+> push할 때 비밀번호 대신 **GitHub Personal Access Token**을 입력합니다.
+> (GitHub → Settings → Developer settings → Personal access tokens)
+
 ---
+
+### 2-4. 제출용 README 작성 위치
+- 제출용 README는 저장소의 **`submission/README.md`** 를 다 같이 편집합니다. (제출 시 `/home/misys/README.md` 로 복사)
+- **"[내부 조사가 요구되는 파일들]"은 본인 이름 아래만** 수정 → 동시에 고쳐도 충돌이 거의 없음
+- 파일을 추가·수정하는 PR 안에서 README도 **같이** 업데이트 (마감 때 몰아서 쓰지 않기)
+- 한글이 들어간 긴 내용은 터미널에 붙여넣지 말고 GitHub 웹이나 VS Code 같은 편집기로 수정 (글자 깨짐)
 
 ## 3. 커밋 컨벤션
 
@@ -129,18 +159,14 @@ Squash merge를 하면 PR 안의 커밋들이 **하나로 뭉개져서 개인 �
 - 실습실 PC에서 GitHub에 로그인했다면 **작업 후 로그아웃 / 저장된 인증 정보 삭제**
 
 ### 5-2. 올리면 안 되는 파일
-- `build/`, `install/`, `log/` (colcon 빌드 결과물) → `.gitignore`에 등록
-- rosbag (`*.bag`, `*.db3`)
+- `build/`, `install/`, `log/` (colcon 빌드 결과물), rosbag (`*.bag`, `*.db3`) → 저장소 `.gitignore`에 **이미 등록됨**
 - **100MB 넘는 파일** (GitHub에서 거부) — 신경망 가중치·큰 맵 파일은 올리기 전 크기 확인
+- `git add .` 후에는 `git status`로 엉뚱한 파일이 섞이지 않았는지 확인
 
-```gitignore
-build/
-install/
-log/
-__pycache__/
-*.pyc
-*.bag
-*.db3
+### 5-2-1. 원본에서 건드리면 안 되는 부분 확인
+시뮬레이터(F1Tenth Gym)와 race manager는 수정 금지입니다. 아래 명령 결과가 **비어 있어야** 합니다.
+```bash
+git diff baseline --stat -- base_system/f110_simulator/f1tenth_gym base_system/f110_simulator/f1tenth_gym_ros <race_manager 경로>
 ```
 
 ### 5-3. 잘 달리던 버전 잃어버리지 않기
@@ -153,6 +179,11 @@ __pycache__/
 - 평가 때는 run 사이에 알고리즘·파라미터 수정이 불가하므로, **장애물 1·3·5개를 하나의 설정으로** 모두 통과하는지 확인
 
 ### 5-4. 제출물 사고 (0점 방지)
+- **"[변경 사항들]"과 설치 스크립트는 baseline과의 차이로 만들기** — 손으로 기억해서 적으면 빠뜨립니다
+  ```bash
+  git diff baseline --name-status   # A=추가, M=수정, D=삭제된 파일 목록
+  ```
+  → 이 목록에 있는 파일이 `install_final_demo.sh`에 **전부** 반영됐는지 확인
 - **`install_final_demo.sh`는 마감 직전이 아니라 미리, 주기적으로 테스트**
   → 깨끗한 `misys:forza_full` 컨테이너를 새로 띄워서 스크립트만 실행 → 데모가 되는지 확인
 - **README "[레이스 스택 사용법]"은 작성자가 아닌 다른 팀원이 그대로 따라 해서 검증**
@@ -176,9 +207,13 @@ __pycache__/
 - [ ] 모든 팀원 커밋이 각자 이름으로 찍혀 있는지 `git shortlog -sne`로 확인
 - [ ] 함수별 담당자 주석 달았는지
 - [ ] 1-2 코드 규칙 위반 없는지 (GT 사용, 구간별 하드코딩, 시뮬레이터·race manager 수정)
+- [ ] `git diff baseline --stat -- <시뮬레이터·race manager 경로>` 결과가 비어 있는지
+- [ ] `git diff baseline --name-status` 목록 = README "[변경 사항들]" = 설치 스크립트 반영 파일
+- [ ] `baseline` 태그가 원본 커밋에 그대로 있는지 (`git show baseline --stat | head`)
 - [ ] `git log --stat > git_commit_history.txt` 생성
 - [ ] 도커 이미지(`misys:final_demo`) 안에 `.git` 포함됐는지
 - [ ] `/home/misys` 아래 제출물: `README.md`, `install_final_demo.sh`, `git_commit_history.txt`, `final_demo.mp4`
+- [ ] `cp submission/README.md /home/misys/` 로 복사했는지
 - [ ] README 목차 4개: "[레이스 스택 사용법]", "[변경 사항들]", "[내부 조사가 요구되는 파일들]", "[자체 평가 결과]"
 - [ ] 깨끗한 `misys:forza_full` 컨테이너에서 `install_final_demo.sh` → 데모 성공
 - [ ] 다른 팀원이 README 절차만 보고 실행 성공

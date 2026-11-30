@@ -521,7 +521,7 @@ class ParticleFiler(Node):
 
     def compute_motion_noise(self, action):
         distance = np.hypot(action[0], action[1])
-        rotation = abs(action[2])
+        rotation = abs((action[2] + np.pi) % (2 * np.pi) - np.pi)
 
         sigma_x = self.MOTOIN_BASE_X + self,MOTION_K_X_DIST * distance
         sigma_y = self.MOTION_BASE_Y + self.MOTION_K_Y_DIST * distance + self.MOTION_K_Y_TURN * rotation

@@ -27,6 +27,18 @@ particle_filter:
     motion_dispersion_x: 0.02
     motion_dispersion_y: 0.01
     motion_dispersion_theta: 0.10
+    # motion model adaptive noise
+    motion_base_x: 0.005
+    motion_base_y: 0.003
+    motion_base_theta: 0.02
+    motion_k_x_dist: 0.15
+    motion_k_y_dist: 0.08
+    motion_k_y_turn: 0.15
+    motion_k_theta_dist: 0.05
+    motion_k_theta_turn: 0.8
+    motion_max_x: 0.1
+    motion_max_y: 0.1
+    motion_max_theta: 0.25
     # sensor model variant, variant 2 good for rmgpu, 3 doesn't work for rmgpu
     rangelib_variant: 2
 

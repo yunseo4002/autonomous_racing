@@ -80,9 +80,21 @@ class ParticleFiler(Node):
         self.declare_parameter('z_rand')
         self.declare_parameter('z_hit')
         self.declare_parameter('sigma_hit')
+        self.declare_parameter('adaptive_motion_enabled')
         self.declare_parameter('motion_dispersion_x')
         self.declare_parameter('motion_dispersion_y')
         self.declare_parameter('motion_dispersion_theta')
+        self.declare_parameter('motion_base_x')
+        self.declare_parameter('motion_base_y')
+        self.declare_parameter('motion_base_theta')
+        self.declare_parameter('motion_k_x_dist')
+        self.declare_parameter('motion_k_y_dist')
+        self.declare_parameter('motion_k_y_turn')
+        self.declare_parameter('motion_k_theta_dist')
+        self.declare_parameter('motion_k_theta_turn')
+        self.declare_parameter('motion_max_x')
+        self.declare_parameter('motion_max_y')
+        self.declare_parameter('motion_max_theta')
         self.declare_parameter('scan_topic')
         self.declare_parameter('odometry_topic')
 
@@ -110,6 +122,20 @@ class ParticleFiler(Node):
         self.MOTION_DISPERSION_X     = self.get_parameter('motion_dispersion_x').value
         self.MOTION_DISPERSION_Y     = self.get_parameter('motion_dispersion_y').value
         self.MOTION_DISPERSION_THETA = self.get_parameter('motion_dispersion_theta').value
+
+        # motion model adaptive noise
+        self.ADAPTIVE_MOTION_ENABLED = self.get_parameter('adaptive_motion_enabled').value
+        self.MOTION_BASE_X = self.get_parameter('motion_base_x').value
+        self.MOTION_BASE_Y = self.get_parameter('motion_base_y').value
+        self.MOTION_BASE_THETA = self.get_parameter('motion_base_theta').value
+        self.MOTION_K_X_DIST = self.get_parameter('motion_k_x_dist').value
+        self.MOTION_K_Y_DIST = self.get_parameter('motion_k_y_dist').value
+        self.MOTION_K_Y_TURN = self.get_parameter('motion_k_y_turn').value
+        self.MOTION_K_THETA_DIST = self.get_parameter('motion_k_theta_dist').value
+        self.MOTION_K_THETA_TURN = self.get_parameter('motion_k_theta_turn').value
+        self.MOTION_MAX_X = self.get_parameter('motion_max_x').value
+        self.MOTION_MAX_Y = self.get_parameter('motion_max_y').value
+        self.MOTION_MAX_THETA = self.get_parameter('motion_max_theta').value
         
         # various data containers used in the MCL algorithm
         self.MAX_RANGE_PX = None
@@ -492,6 +518,18 @@ class ParticleFiler(Node):
         if self.RANGELIB_VAR > 0:
             self.range_method.set_sensor_model(self.sensor_model_table)
 
+
+    def compute_motion_noise(self, action):
+        distance = np.hypot(action[0], action[1])
+        rotation = abs(action[2])
+
+        sigma_x = self.MOTOIN_BASE_X + self,MOTION_K_X_DIST * distance
+        sigma_y = self.MOTION_BASE_Y + self.MOTION_K_Y_DIST * distance + self.MOTION_K_Y_TURN * rotation
+        sigma_theta = self.MOTION_BASE_THETA + self.MOTIN_K_THETA_DIST * distance + self.MOTION_K_THETA_TURN * rotation
+
+        return min(sigma_x, self.MOTION_MAX_X), min(sigma_y, self.MOTION_MAX_Y), min(sigma_theta, self.MOTION_MAX_THETA)
+        
+
     def motion_model(self, proposal_dist, action):
         '''
         The motion model applies the odometry to the particle distribution. Since there the odometry
@@ -507,17 +545,31 @@ class ParticleFiler(Node):
         '''
         # rotate the action into the coordinate space of each particle
         # t1 = time.time()
+
+        n = len(proposal_dist)
         cosines = np.cos(proposal_dist[:,2])
         sines = np.sin(proposal_dist[:,2])
 
-        self.local_deltas[:,0] = cosines*action[0] - sines*action[1]
-        self.local_deltas[:,1] = sines*action[0] + cosines*action[1]
-        self.local_deltas[:,2] = action[2]
+        if self.ADAPTIVE_MOTION_ENABLED:
+            sx, sy, st = self.compute_motion_noise(action)
 
-        proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+            local_x = action[0] + np.random.normal(0.0, sx, n)
+            local_y = action[1] + np.random.normal(0.0, sy, n)
+            local_theta = action[2] + np.random.normal(0.0, st, n)
+
+            proposal_dist[:,0] += cosines * local_x - sines * local_y
+            proposal_dist[:,1] += sines * local_x + cosines * local_y
+            proposal_dist[:,2] += local_theta
+            proposal_dist[:,2] = (proposal_dist[:,2] + np.pi) % (2 * np.pi) - np.pi
+        else:
+            self.local_deltas[:,0] = cosines*action[0] - sines*action[1]
+            self.local_deltas[:,1] = sines*action[0] + cosines*action[1]
+            self.local_deltas[:,2] = action[2]
+
+            proposal_dist[:,:] += self.local_deltas
+            proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
+            proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
+            proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''

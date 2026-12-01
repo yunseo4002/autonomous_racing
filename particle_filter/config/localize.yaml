@@ -28,6 +28,7 @@ particle_filter:
     motion_dispersion_y: 0.01
     motion_dispersion_theta: 0.10
     # motion model adaptive noise
+    adaptive_motion_enabled: true
     motion_base_x: 0.005
     motion_base_y: 0.003
     motion_base_theta: 0.02

@@ -745,7 +745,15 @@ class ParticleFiler(Node):
     
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        pose = np.dot(self.particles.transpose(), self.weights)
+        theta = self.particles[:,2]
+
+        sin_sum = np.dot(np.sin(theta), self.weights)
+        cos_sum = np.dot(np.cos(theta), self.weights)
+
+        pose[2] = np.arctan2(sin_sum, cos_sum)
+
+        return pose
 
     def update(self):
         '''

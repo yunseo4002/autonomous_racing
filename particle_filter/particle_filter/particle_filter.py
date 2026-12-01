@@ -523,9 +523,9 @@ class ParticleFiler(Node):
         distance = np.hypot(action[0], action[1])
         rotation = abs((action[2] + np.pi) % (2 * np.pi) - np.pi)
 
-        sigma_x = self.MOTOIN_BASE_X + self,MOTION_K_X_DIST * distance
+        sigma_x = self.MOTION_BASE_X + self.MOTION_K_X_DIST * distance
         sigma_y = self.MOTION_BASE_Y + self.MOTION_K_Y_DIST * distance + self.MOTION_K_Y_TURN * rotation
-        sigma_theta = self.MOTION_BASE_THETA + self.MOTIN_K_THETA_DIST * distance + self.MOTION_K_THETA_TURN * rotation
+        sigma_theta = self.MOTION_BASE_THETA + self.MOTION_K_THETA_DIST * distance + self.MOTION_K_THETA_TURN * rotation
 
         return min(sigma_x, self.MOTION_MAX_X), min(sigma_y, self.MOTION_MAX_Y), min(sigma_theta, self.MOTION_MAX_THETA)
         

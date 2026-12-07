@@ -675,6 +675,19 @@ class ParticleFiler(Node):
         else:
             self.get_logger().info('PLEASE SET rangelib_variant PARAM to 0-4')
 
+
+    def systematic_resample(self, weights, n=None):
+        if n is None:
+            n = len(weights)
+
+        cumulative = np.cumsum(weights)
+        cumulative[-1] = 1.0
+
+        positions = (np.random.random() + np.arange(n)) / n
+        indices = np.searchsorted(cumulative, positions, side='right')
+        return indices
+
+
     def MCL(self, a, o):
         '''
         Performs one step of Monte Carlo Localization.
@@ -688,7 +701,8 @@ class ParticleFiler(Node):
         if self.SHOW_FINE_TIMING:
             t = time.time()
         # draw the proposal distribution from the old particles
-        proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
+        #proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
+        proposal_indices = self.systematic_resample(self.weights)
         proposal_distribution = self.particles[proposal_indices,:]
         if self.SHOW_FINE_TIMING:
             t_propose = time.time()

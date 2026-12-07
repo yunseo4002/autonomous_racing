@@ -520,16 +520,27 @@ namespace ranges {
 		}
 
 		#if SENSOR_MODEL_HELPERS == 1
+		// log table 미리 계산 -> 연산 시간 감소 기대
 		void set_sensor_model(double *table, int table_width) {
-			// convert the sensor model from a numpy array to a vector array
-			for (int i = 0; i < table_width; ++i)
-			{
-				std::vector<double> table_row;
-				for (int j = 0; j < table_width; ++j)
-					table_row.push_back(table[table_width*i + j]);
-				sensor_model.push_back(table_row);
-			}
+		    sensor_model.clear();
+		    log_sensor_model.clear();
+
+		    for (int i = 0; i < table_width; ++i) {
+		        std::vector<double> row, log_row;
+		        row.reserve(table_width);
+		        log_row.reserve(table_width);
+
+			for (int j = 0; j < table_width; ++j) {
+		            double p = table[table_width*i + j];
+		            row.push_back(p);
+		            log_row.push_back(std::log(std::max(p, 1e-300)));
+		        }
+
+		        sensor_model.push_back(row);
+		        log_sensor_model.push_back(log_row);
+		    }
 		}
+
 		void eval_sensor_model(float * obs, float * ranges, double * outs, int rays_per_particle, int particles) {
 			float inv_world_scale = 1.0 / map.world_scale;
 			// do no allocations in the main loop
@@ -613,6 +624,76 @@ namespace ranges {
 
 		// this is to compute a lidar sensor model using radial (calc_range_pair) optimizations
 		// this is only exact for a certain set of downsample amounts
+
+		// log weight 계산용
+		void calc_range_repeat_angles_eval_log_sensor_model(float *ins, float *angles, float *obs, double *weights, int num_particles, int num_angles) {
+			#if ROS_WORLD_TO_GRID_CONVERSION == 1
+			// cache constants
+			float inv_world_scale = 1.0 / map.world_scale;
+			float world_angle = map.world_angle;
+			float world_origin_x = map.world_origin_x;
+			float world_origin_y = map.world_origin_y;
+			float world_sin_angle = map.world_sin_angle;
+			float world_cos_angle = map.world_cos_angle;
+		
+			float rotation_const = -1.0 * world_angle - 3.0 * M_PI / 2.0;
+
+			// coordinate conversion variables
+			float x_world;
+			float y_world;
+			float theta_world;
+
+			float x;
+			float y;
+			float temp;
+			float theta;
+
+			// sensor model variables
+			double log_weight;
+			float r;
+			float d;
+
+			int i;
+			int a;
+
+			for (i = 0; i < num_particles; ++i) {
+				x_world = ins[i*3]; 
+				y_world = ins[i*3+1];
+				theta_world = ins[i*3+2];
+
+				theta = -theta_world + rotation_const;
+ 
+				x = (x_world - world_origin_x) * inv_world_scale; 
+				y = (y_world - world_origin_y) * inv_world_scale;
+
+				temp = x;
+
+				x = world_cos_angle*x - world_sin_angle*y;
+				y = world_sin_angle*temp + world_cos_angle*y;
+
+				// initialize log weight
+				log_weight = 0.0;
+
+				for (a = 0; a < num_angles; ++a)
+				{
+					// predicted range
+					d = calc_range(y, x, theta - angles[a]);
+
+					d = std::min<float>(std::max<float>(d, 0.0), (float)log_sensor_model.size() - 1.0);
+
+					// observed range
+					r = obs[a] * inv_world_scale;
+					r = std::min<float>(std::max<float>(r, 0.0), (float)log_sensor_model.size() - 1.0);
+
+	    				// accumulate log probability
+					log_weight += log_sensor_model[(int)r][(int)d];
+				}
+
+			weights[i] = log_weight;
+			}
+			#endif
+		}
+
 		void calc_range_many_radial_optimized(float * ins, float * outs, int num_particles, int num_rays, float min_angle, float max_angle) {
 			#if ROS_WORLD_TO_GRID_CONVERSION == 1
 			// cache these constants on the stack for efficiency
@@ -685,6 +766,7 @@ namespace ranges {
 
 		#if SENSOR_MODEL_HELPERS == 1
 		std::vector<std::vector<double> > sensor_model;
+		std::vector<std::vector<double> > log_sensor_model; // log weight 계산용
 		#endif
 	};
 

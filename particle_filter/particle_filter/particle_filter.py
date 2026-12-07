@@ -155,6 +155,8 @@ class ParticleFiler(Node):
         self.first_sensor_update = True
         self.state_lock = Lock()
 
+        self.last_sensor_success = False
+
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
 
@@ -610,9 +612,12 @@ class ParticleFiler(Node):
             else:
                 self.get_logger().info('Cannot use radial optimizations with non-CDDT based methods, use rangelib_variant 2')
         elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR_ONE_SHOT:
+            # log weight 계산으로 변경
             self.queries[:,:] = proposal_dist[:,:]
-            self.range_method.calc_range_repeat_angles_eval_sensor_model(self.queries, self.downsampled_angles, obs, self.weights)
-            np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
+            self.range_method.calc_range_repeat_angles_eval_log_sensor_model(self.queries, self.downsampled_angles, obs, weights)
+            #np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
+            weights *= self.INV_SQUASH_FACTOR
+
         elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR:
             if self.SHOW_FINE_TIMING:
                 t_start = time.time()
@@ -687,6 +692,24 @@ class ParticleFiler(Node):
         indices = np.searchsorted(cumulative, positions, side='right')
         return indices
 
+    def normalize_log_weights(self, log_weights):
+        finite = np.isfinite(log_weights)
+
+        if not np.any(finite):
+            return None
+
+        max_log = np.max(log_weights[finite])
+
+        weights = np.zeros(len(log_weights),dtype=np.float64)
+        weights[finite] = np.exp(log_weights[finite] - max_log)
+        weight_sum = np.sum(weights)
+
+        if not np.isfinite(weight_sum) or weight_sum <= 0.0:
+            return None
+
+        weights /= weight_sum
+
+        return weights
 
     def MCL(self, a, o):
         '''
@@ -700,6 +723,7 @@ class ParticleFiler(Node):
         '''
         if self.SHOW_FINE_TIMING:
             t = time.time()
+
         # draw the proposal distribution from the old particles
         #proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
         proposal_indices = self.systematic_resample(self.weights)
@@ -713,39 +737,56 @@ class ParticleFiler(Node):
             t_motion = time.time()
 
         # compute the sensor model
-        self.sensor_model(proposal_distribution, o, self.weights)
+        # log weight으로 변경
+        log_weights = np.empty(len(proposal_distribution),dtype=np.float64)
+        self.sensor_model(proposal_distribution, o, log_weights)
         if self.SHOW_FINE_TIMING:
             t_sensor = time.time()
 
         # normalize importance weights
-        self.weights /= np.sum(self.weights)
+        # log weight으로 변경
+        normalized_weights = self.normalize_log_weights(log_weights)
+
+        if normalized_weights is None:
+            self.get_logger().warning('Invalid log weights. Resetting to uniform.')
+
+            self.weights.fill(1.0 / len(proposal_distribution))
+
+            self.last_sensor_success = False
+
+        else:
+            self.weights = normalized_weights
+            self.last_sensor_success = True
+        
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
-        
+
+        # normalize_log_weights()에 역할 위임
         # -------------------- normalize weights (robust) --------------------
         # (a) 비정상 값 치환
         #   - NaN/Inf -> 0 으로 (일단 버리되 아래서 바닥값 더해줌)
-        np.nan_to_num(self.weights, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        #np.nan_to_num(self.weights, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         # (b) 음수 방지 (수치오차로 음수 튀는 경우)
-        np.maximum(self.weights, 0.0, out=self.weights)
+        #np.maximum(self.weights, 0.0, out=self.weights)
 
         # (c) 전부 0 이면 균등 분포로 리셋
-        wsum = float(np.sum(self.weights))
-        if not np.isfinite(wsum) or wsum <= 0.0:
-            self.get_logger().warn('Weight sum invalid (nan/inf/zero). Resetting to uniform.')
-            self.weights.fill(1.0 / self.MAX_PARTICLES)
-        else:
+        #wsum = float(np.sum(self.weights))
+        #if not np.isfinite(wsum) or wsum <= 0.0:
+        #    self.get_logger().warn('Weight sum invalid (nan/inf/zero). Resetting to uniform.')
+        #    self.weights.fill(1.0 / self.MAX_PARTICLES)
+        #else:
         # (d) 작은 바닥값을 더해 디바이드바이제로/언더플로우 완화
         #     epsilon은 파티클 수에 따라 작게 설정
-            eps = 1e-12
-            self.weights += eps
-            self.weights /= np.sum(self.weights)
+        #    eps = 1e-12
+        #    self.weights += eps
+        #    self.weights /= np.sum(self.weights)
         # ----------------------------------------------------------------------
 
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
             t_total = (t_norm - t) / 100.0
+
         if self.SHOW_FINE_TIMING and self.iters % 10 == 0:
             self.get_logger().info(str([
                 'MCL: propose:', np.round((t_propose - t) / t_total, 2),

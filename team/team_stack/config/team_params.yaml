@@ -1,0 +1,39 @@
+# One parameter file for the whole team stack. Every value is global for the whole race:
+# nothing here depends on a position on the map (course rule: no per-section tuning).
+team_pf:
+  ros__parameters:
+    pf.n_particles: 1200
+    pf.n_init: 6000
+    pf.n_beams: 72
+    pf.laser_offset: 0.27        # lidar ahead of base_link [m]
+    pf.sigma_hit: 0.10
+    pf.slip_model: true          # lateral velocity from yaw rate (odometry has none)
+
+team_perception:
+  ros__parameters:
+    det.max_range: 10.0
+    det.wall_dist: 0.22          # point must be this far from every map wall [m]
+    det.max_size: 0.7
+    det.confirm_hits: 3
+    det.miss_limit: 12
+
+team_planner:
+  ros__parameters:
+    rate_hz: 40.0
+    planner_type: adam3          # adam3 (ADAM III waypoints + QP) / qp
+    adam3_trajectory: qp         # qp (smoothed) / bezier (paper's Bezier as is)
+    plan.speed_scale: 0.8        # single global factor on the race line speed
+    plan.narrow_width: 1.0       # [m] obstacle-wall gap below this = narrow side
+    plan.gap_weight: 10.0        # how strongly a narrow side is avoided (0 = off)
+    plan.obs_margin: 0.28
+    plan.wall_margin: 0.22
+    plan.a_dev_plan: 7.0
+    plan.a_dev_max: 5.0
+
+team_control:
+  ros__parameters:
+    rate_hz: 50.0
+    mpc.q_ey: 12.0
+    mpc.q_epsi: 3.0
+    mpc.r_du: 25.0
+    mpc.k_int: 0.5

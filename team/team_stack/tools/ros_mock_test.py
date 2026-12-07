@@ -185,7 +185,7 @@ def main():
         od.twist.twist.linear.x = float(obs['linear_vels_x'][0]) + rng.normal(0, 0.05)
         od.twist.twist.linear.y = 0.0
         od.twist.twist.angular.z = float(obs['ang_vels_z'][0]) + rng.normal(0, 0.05)
-        for cb in bus['subs'].get('/state_estimation/odom', []):
+        for cb in bus['subs'].get('/early_fusion/odom', []):
             cb(od)
         if step % 3 == 0:   # ~33 Hz lidar
             sc = Scan()

@@ -4,7 +4,7 @@
 
 | 노드 | 소스 | 입력 | 출력 | 한 줄 설명 |
 |---|---|---|---|---|
-| `team_pf` | `nodes/pf_node.py`, `localization/pf.py`, `common/occupancy.py` | `/scan`, `/state_estimation/odom`(twist만), `/initialpose` | `/team/pf/odom`, `/team/pf/particles` | 파티클 필터(MCL)로 맵 위 자차 위치를 추정 |
+| `team_pf` | `nodes/pf_node.py`, `localization/pf.py`, `common/occupancy.py` | `/scan`, `/early_fusion/odom`(twist만), `/initialpose` | `/team/pf/odom`, `/team/pf/particles` | 파티클 필터(MCL)로 맵 위 자차 위치를 추정 |
 | `team_perception` | `nodes/perception_node.py`, `perception/detector.py` | `/scan`, `/team/pf/odom` | `/team/obstacles`, `/team/obstacles/markers` | 맵에 없는 LiDAR 점을 묶어 장애물로 인식하고 Frenet 좌표로 추적 |
 | `team_planner` | `nodes/planner_node.py`, `planning/adam3_planner.py`, `planning/local_planner.py` | `/team/pf/odom`, `/team/obstacles` | `/team/local_path`, `/team/local_path/markers` | 레이싱라인 추종과 회피를 하나의 QP로 계획, 속도 프로파일 생성 |
 | `team_control` | `nodes/control_node.py`, `control/mpc.py` | `/team/pf/odom`, `/team/local_path` | `/drive` | LTV-MPC로 조향, 속도 프로파일로 속도 명령 |

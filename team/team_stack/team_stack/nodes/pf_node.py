@@ -32,7 +32,7 @@ class PFNode(Node):
         super().__init__('team_pf')
         yaml_path, wp_path, key = declare_map_params(self)
         self.declare_parameter('scan_topic', '/scan')
-        self.declare_parameter('odom_topic', '/state_estimation/odom')
+        self.declare_parameter('odom_topic', '/early_fusion/odom')
         self.declare_parameter('out_topic', '/team/pf/odom')
         prm = params_with_prefix(self, 'pf', PF_DEFAULTS)
 

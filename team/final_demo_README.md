@@ -102,7 +102,7 @@ source ~/forza_ws/race_stack/install/setup.bash
 
 ```
 /scan ─────────────┬──────────────────────────────┐
-/state_estimation/odom (twist만 사용)              │
+/early_fusion/odom (twist만 사용)              │
    │               │                              │
    ▼               ▼                              ▼
 team_pf  ──/team/pf/odom──▶ team_perception ──/team/obstacles──▶ team_planner ──/team/local_path──▶ team_control ──/drive──▶ 시뮬레이터

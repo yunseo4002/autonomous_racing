@@ -1,7 +1,7 @@
 """Monte Carlo Localization (particle filter) on a known occupancy map.
 
 Inputs while driving: LiDAR scan + wheel/IMU odometry *velocities* only.
-The pose part of /state_estimation/odom is the simulator's Ground Truth, so it is
+The pose part of the odometry topic is the simulator's Ground Truth, so it is
 never used. The initial pose is found by spreading particles along the race line
 (global localization restricted to the track), so no Ground Truth pose is needed
 to start either.

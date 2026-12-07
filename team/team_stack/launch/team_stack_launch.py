@@ -22,7 +22,7 @@ def generate_launch_description():
         DeclareLaunchArgument('map_dir', default_value=default_map_dir),
         DeclareLaunchArgument('map_name', default_value='berlin'),
         DeclareLaunchArgument('scan_topic', default_value='/scan'),
-        DeclareLaunchArgument('odom_topic', default_value='/state_estimation/odom'),
+        DeclareLaunchArgument('odom_topic', default_value='/early_fusion/odom'),
         DeclareLaunchArgument('drive_topic', default_value='/drive'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),

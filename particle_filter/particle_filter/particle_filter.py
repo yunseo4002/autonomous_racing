@@ -163,6 +163,34 @@ class ParticleFiler(Node):
         self.MIN_VALID_BEAMS = 40
         self.POS_INF_AS_MAX_RANGE = False
 
+        # 유효 파티클 검증
+        self.last_valid_particle_ratio = None
+
+
+        # 위치 추정 신뢰도 판단 기준
+        self.CONF_POS_HIGH = 0.05
+        self.CONF_POS_LOW = 0.15
+
+        self.CONF_YAW_HIGH = np.deg2rad(2.0)
+        self.CONF_YAW_LOW = np.deg2rad(5.0)
+
+        self.CONF_SCAN_TOLERANCE = 0.30
+        self.CONF_SCAN_HIGH = 0.85
+        self.CONF_SCAN_LOW = 0.60
+
+        self.CONF_VALID_HIGH = 0.95
+        self.CONF_MAX_SCAN_AGE = 0.15
+        self.CONF_REQUIRED_SCANS = 3
+
+        # LiDAR 관측 식별 및 수신 시각
+        self.confidence_scan_stamp = None
+        self.confidence_scan_received_at = None
+        self.confidence_range_cap = self.MAX_RANGE_METERS
+
+        # 신뢰도 초기화
+        self.reset_localization_confidence()
+
+
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
 
@@ -406,14 +434,21 @@ class ParticleFiler(Node):
 
         # 유효 측정값 검사
         valid = (np.isfinite(r) & (r >= range_min) & (r <= range_max))
-        # TEMP: 유효 Beam 개수 확인
-        if np.count_nonzero(valid) < len(r):
-            self.get_logger().info(f'Valid beams: {np.count_nonzero(valid)}/{len(r)}')
 
         # 유효 거리 및 대응 각도 저장
         self.downsampled_ranges = np.ascontiguousarray(np.minimum(r[valid], cap), dtype=np.float32)
         self.valid_lidar_angles = np.ascontiguousarray(self.downsampled_angles[valid], dtype=np.float32)
 
+        # 위치 추정 신뢰도 판단용 LiDAR 정보
+        stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+
+        if stamp != self.confidence_scan_stamp:
+            self.confidence_scan_stamp = stamp
+            self.confidence_scan_received_at = time.monotonic()
+
+        self.confidence_range_cap = cap
+
+        
         self.lidar_initialized = True
 
 
@@ -461,6 +496,10 @@ class ParticleFiler(Node):
             self.particles[:,0] = self.inferred_pose[0] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
             self.particles[:,1] = self.inferred_pose[1] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
             self.particles[:,2] = self.inferred_pose[2] + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+
+            self.last_valid_particle_ratio = None
+            self.reset_localization_confidence()
+
             self.state_lock.release()
     
     def clicked_pose(self, msg):
@@ -483,6 +522,10 @@ class ParticleFiler(Node):
         self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+
+        self.last_valid_particle_ratio = None
+        self.reset_localization_confidence()
+
         self.state_lock.release()
 
     def initialize_global(self):
@@ -503,6 +546,10 @@ class ParticleFiler(Node):
         Utils.map_to_world(permissible_states, self.map_info)
         self.particles = permissible_states
         self.weights[:] = 1.0 / self.MAX_PARTICLES
+
+        self.last_valid_particle_ratio = None
+        self.reset_localization_confidence()
+
         self.state_lock.release()
 
     def precompute_sensor_model(self):
@@ -611,6 +658,35 @@ class ParticleFiler(Node):
             proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
             proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
 
+    def valid_particle_mask(self, particles):
+        # 일단 전부 무효 상태로 처리
+        valid = np.zeros(len(particles), dtype=bool)
+
+        # NaN, Inf가 없는 파티클의 인덱스
+        finite_indices = np.flatnonzero(np.isfinite(particles).all(axis=1))
+
+        if finite_indices.size == 0:
+            return valid
+
+        # 실제 좌표를 지도 좌표로 변환
+        grid = particles[finite_indices].copy()
+
+        with np.errstate(over='ignore', invalid='ignore'):
+            Utils.world_to_map(grid, self.map_info)
+
+        height, width = self.permissible_region.shape
+
+        # 지도 내부에 존재하는지 검사
+        inside = (np.isfinite(grid[:, :2]).all(axis=1)
+                & (grid[:, 0] >= 0) & (grid[:, 0] < width) & (grid[:, 1] >= 0) & (grid[:, 1] < height))
+
+        # 지도 내부의 파티클에 대해 점유 상태 검사
+        if np.any(inside):
+            cells = np.floor(grid[inside, :2]).astype(np.intp)
+            valid[finite_indices[inside]] = (self.permissible_region[cells[:, 1],cells[:, 0]])
+
+        return valid
+
     def sensor_model(self, proposal_dist, obs, weights, angles):
         '''
         This function computes a probablistic weight for each particle in the proposal distribution.
@@ -651,8 +727,10 @@ class ParticleFiler(Node):
                 self.get_logger().info('Cannot use radial optimizations with non-CDDT based methods, use rangelib_variant 2')
         elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR_ONE_SHOT:
             # log weight 계산으로 변경
-            self.queries[:,:] = proposal_dist[:,:]
-            self.range_method.calc_range_repeat_angles_eval_log_sensor_model(self.queries, angles, obs, weights)
+            n = len(proposal_dist)
+            self.queries[:n,:] = proposal_dist
+
+            self.range_method.calc_range_repeat_angles_eval_log_sensor_model(self.queries[:n], angles, obs, weights)
             #np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
             weights *= self.INV_SQUASH_FACTOR
 
@@ -774,21 +852,44 @@ class ParticleFiler(Node):
         if self.SHOW_FINE_TIMING:
             t_motion = time.time()
 
+        # 유효 파티클 검사
+        valid = self.valid_particle_mask(proposal_distribution)
+        n_valid = np.count_nonzero(valid)
+        n_total = len(proposal_distribution)
+
+        self.last_valid_particle_ratio = n_valid / n_total
+
+        if n_valid == 0:
+            self.get_logger().warning('ALL proposed particles are invalid')
+            self.last_sensor_success = False
+            return False
+
+
         # compute the sensor model
         # log weight으로 변경
-        log_weights = np.empty(len(proposal_distribution),dtype=np.float64)
-        self.sensor_model(proposal_distribution, o, log_weights, angles)
+        if n_valid == n_total:
+            log_weights = np.empty(len(proposal_distribution),dtype=np.float64)
+            self.sensor_model(proposal_distribution, o, log_weights, angles)
+        else:
+            log_weights = np.full(n_total, -np.inf, dtype=np.float64)
+            valid_log_weights = np.empty(n_valid, dtype=np.float64)
+
+            self.sensor_model(proposal_distribution[valid], o, valid_log_weights, angles)
+
+            log_weights[valid] = valid_log_weights
+
         if self.SHOW_FINE_TIMING:
             t_sensor = time.time()
 
-        # normalize importance weights
+        # normalize log weights
         # log weight으로 변경
         normalized_weights = self.normalize_log_weights(log_weights)
 
         if normalized_weights is None:
-            self.get_logger().warning('Invalid log weights. Resetting to uniform.')
+            self.get_logger().warning('Invalid log weights.')
 
-            self.weights.fill(1.0 / len(proposal_distribution))
+            self.weights = np.zeros(n_total, dtype=np.float64)
+            self.weights[valid] = 1.0 / n_valid
 
             self.last_sensor_success = False
 
@@ -796,6 +897,9 @@ class ParticleFiler(Node):
             self.weights = normalized_weights
             self.last_sensor_success = True
         
+        if n_valid < n_total:
+            proposal_distribution[~valid] = proposal_distribution[np.flatnonzero(valid)[0]]
+
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
 
@@ -835,7 +939,43 @@ class ParticleFiler(Node):
 
         # save the particles
         self.particles = proposal_distribution
+
+        return True
     
+    def motion_only_update(self, action):
+        proposal_distribution = self.particles.copy()
+
+        self.motion_model(proposal_distribution, action)
+
+        valid = self.valid_particle_mask(proposal_distribution)
+
+        n_valid = np.count_nonzero(valid)
+        n_total = len(proposal_distribution)
+
+        self.last_valid_particle_ratio = n_valid / n_total
+        self.last_sensor_success = False
+
+        # 기존 가중치를 유지하되 무효 파티클 제외
+        weights = self.weights.copy()
+        weights[~valid] = 0.0
+        weight_sum = np.sum(weights)
+
+        # 유효한 것이 없는 경우
+        if not np.isfinite(weight_sum) or weight_sum <= 0.0:
+            self.get_logger().warning('No valid weighted particles in motion update.')
+            return False
+
+        weights /= weight_sum
+
+        # 무효 좌표 처리
+        if n_valid < n_total:
+            proposal_distribution[~valid] = proposal_distribution[np.flatnonzero(valid)[0]]
+
+        self.particles = proposal_distribution
+        self.weights = weights
+
+        return True
+
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
         pose = np.dot(self.particles.transpose(), self.weights)
@@ -847,6 +987,148 @@ class ParticleFiler(Node):
         pose[2] = np.arctan2(sin_sum, cos_sum)
 
         return pose
+
+
+    def calculate_scan_agreement(self, pose, observation, angles):
+        # 유효 LiDAR Beam 확인
+        n_beams = len(observation)
+
+        if n_beams < self.MIN_VALID_BEAMS:
+            return np.nan, np.nan
+
+        if n_beams != len(angles):
+            return np.nan, np.nan
+
+        # 추정 위치 검증
+        if not np.all(np.isfinite(pose)):
+            return np.nan, np.nan
+
+        pose_array = pose.reshape(1, 3)
+
+        if not self.valid_particle_mask(pose_array)[0]:
+            return np.nan, np.nan
+
+        # 추정 위치에서 각 Beam의 탐색 방향 설정
+        queries = np.empty((n_beams, 3), dtype=np.float32)
+
+        queries[:, 0] = pose[0]
+        queries[:, 1] = pose[1]
+        queries[:, 2] = pose[2] + angles
+
+        # 지도 기반 예상 거리 계산
+        predicted_ranges = np.empty(n_beams, dtype=np.float32)
+
+        self.range_method.calc_range_many(queries, predicted_ranges)
+
+        # 예상 거리 검증
+        if not np.all(np.isfinite(predicted_ranges)):
+            return np.nan, np.nan
+
+        if np.any(predicted_ranges < 0.0):
+            return np.nan, np.nan
+
+        # 실제 관측과 동일한 최대 거리 적용
+        np.minimum(predicted_ranges, self.confidence_range_cap, out=predicted_ranges)
+
+        # 실제 거리와 예상 거리의 차이
+        errors = np.abs(observation - predicted_ranges)
+
+        # 허용 오차 이내의 Beam 비율
+        agreement = np.count_nonzero(errors <= self.CONF_SCAN_TOLERANCE) / n_beams
+
+        # 거리 오차의 중앙값
+        median_error = float(np.median(errors))
+
+        return float(agreement), median_error
+
+    def reset_localization_confidence(self):
+        self.localization_confidence = 'LOW'
+
+        self.position_std = np.nan
+        self.yaw_std = np.nan
+        self.scan_agreement = np.nan
+        self.scan_median_error = np.nan
+        self.confidence_scan_age = np.inf
+
+        self.confidence_high_count = 0
+        self.last_confidence_scan_stamp = self.confidence_scan_stamp
+
+        self.last_sensor_success = False
+
+    def update_localization_confidence(self, pose, observation, angles):
+        # 새로운 LiDAR 관측인지 확인
+        new_scan = (self.confidence_scan_stamp is not None
+                and self.confidence_scan_stamp != self.last_confidence_scan_stamp)
+
+        self.last_confidence_scan_stamp = self.confidence_scan_stamp
+
+        # 위치 표준편차 계산
+        dx = self.particles[:, 0] - pose[0]
+        dy = self.particles[:, 1] - pose[1]
+
+        self.position_std = float(np.sqrt(np.sum(self.weights * (dx**2 + dy**2))))
+
+        # 방향각 표준편차 계산
+        c = np.sum(self.weights * np.cos(self.particles[:, 2]))
+
+        s = np.sum(self.weights * np.sin(self.particles[:, 2]))
+
+        r = np.clip(np.hypot(c, s), 1e-12, 1.0)
+
+        self.yaw_std = float(np.sqrt(-2.0 * np.log(r)))
+
+        # LiDAR 관측 최신성 확인
+        if self.confidence_scan_received_at is None:
+            self.confidence_scan_age = np.inf
+        else:
+            self.confidence_scan_age = (time.monotonic() - self.confidence_scan_received_at)
+
+        # 이전 관측 일치도 결과 제거
+        self.scan_agreement = np.nan
+        self.scan_median_error = np.nan
+
+        # 갱신 성공 여부 확인
+        if (not self.last_sensor_success or self.last_valid_particle_ratio is None
+                or self.last_valid_particle_ratio <= 0.0 or self.confidence_scan_age > self.CONF_MAX_SCAN_AGE
+                or not np.all(np.isfinite([self.position_std, self.yaw_std, self.last_valid_particle_ratio]))):
+            self.localization_confidence = 'LOW'
+            self.confidence_high_count = 0
+            return
+
+        # LiDAR 관측 일치도 계산
+        self.scan_agreement, self.scan_median_error = (self.calculate_scan_agreement(pose, observation, angles))
+
+        if not np.isfinite(self.scan_agreement):
+            self.localization_confidence = 'LOW'
+            self.confidence_high_count = 0
+            return
+
+        # 신뢰도가 높을 조건
+        high = (self.position_std <= self.CONF_POS_HIGH and self.yaw_std <= self.CONF_YAW_HIGH
+                and self.scan_agreement >= self.CONF_SCAN_HIGH and self.last_valid_particle_ratio >= self.CONF_VALID_HIGH)
+        # 신뢰도가 낮을 조건
+        low = (self.position_std > self.CONF_POS_LOW or self.yaw_std > self.CONF_YAW_LOW or self.scan_agreement < self.CONF_SCAN_LOW)
+
+        # 최종 신뢰도 판단
+        if low:
+            self.localization_confidence = 'LOW'
+            self.confidence_high_count = 0
+
+        elif high:
+            # 새로운 관측만 수렴 횟수에 포함
+            if new_scan:
+                self.confidence_high_count = min(self.confidence_high_count + 1, self.CONF_REQUIRED_SCANS)
+
+            if self.confidence_high_count >= self.CONF_REQUIRED_SCANS:
+                self.localization_confidence = 'HIGH'
+            else:
+                self.localization_confidence = 'MEDIUM'
+
+        else:
+            self.localization_confidence = 'MEDIUM'
+            self.confidence_high_count = 0
+
+
 
     def update(self):
         '''
@@ -871,13 +1153,35 @@ class ParticleFiler(Node):
 
                 # run the MCL update algorithm
                 if len(observation) >= self.MIN_VALID_BEAMS:
-                    self.MCL(action, observation, angles)
+                    updated = self.MCL(action, observation, angles)
                 else:
-                    self.motion_model(self.particles, action)
-                    self.last_sensor_success = False
+                    updated = self.motion_only_update(action)
+
+                if not updated:
+                    self.reset_localization_confidence()
+                    self.state_lock.release()
+                    return
 
                 # compute the expected value of the robot pose
                 self.inferred_pose = self.expected_pose()
+
+                # 위치 추정 신뢰도 확인
+                self.update_localization_confidence(self.inferred_pose, observation, angles)
+
+                # 위치 추정 신뢰도 확인 로그 띄우기
+                #if self.iters % 10 == 0:
+                #    self.get_logger().info(
+                #        f'Confidence: {self.localization_confidence} | '
+                #        f'Pos std: {self.position_std:.4f} m | '
+                #        f'Yaw std: {np.rad2deg(self.yaw_std):.3f} deg | '
+                #        f'Scan: {self.scan_agreement * 100:.2f}% | '
+                #        f'Median: {self.scan_median_error:.3f} m | '
+                #        f'Valid: {self.last_valid_particle_ratio * 100:.2f}% | '
+                #        f'Age: {self.confidence_scan_age * 1000:.1f} ms | '
+                #        f'Count: {self.confidence_high_count} | '
+                #        f'Sensor: {self.last_sensor_success}'
+                #    )
+
                 # laser to base_link
                 self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
                 self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])

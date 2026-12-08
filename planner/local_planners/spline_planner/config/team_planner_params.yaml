@@ -1,0 +1,36 @@
+spliner_node:
+  ros__parameters:
+    rate_hz: 20.0
+    trajectory: qp            # qp (ADAM III 결정 + QP 경로) / bezier (논문 Bezier 그대로)
+    plan.ds: 0.2
+    plan.horizon_time: 1.6
+    plan.horizon_min: 6.0
+    plan.horizon_max: 16.0
+    plan.car_width: 0.26
+    plan.car_length: 0.58
+    plan.wall_margin: 0.22   # 벽 여유
+    plan.obs_margin: 0.32   # 장애물 옆 여유 (+ 차폭/2)
+    plan.obs_s_pad: 0.5
+    plan.w_ref: 1.0
+    plan.w_d1: 8.0
+    plan.w_d2: 600.0
+    plan.v_smooth_ref: 4.0
+    plan.kappa_max: 1.1
+    plan.gap_cap: 1.0
+    plan.gap_tie: 0.1
+    plan.side_hysteresis: 0.25
+    plan.decide_pad: 0.6
+    plan.decide_inflate: 0.15
+    plan.commit_dist: 2.0   # 장애물 이 거리(+commit_time*v) 안에서는 회피 방향 고정
+    plan.commit_time: 0.8
+    plan.speed_scale: 1.0   # 속도는 /global_waypoints_scaled (speed_scaler) 를 그대로 쓰므로 1.0
+    plan.a_lat_max: 8.0
+    plan.narrow_width: 1.0   # 장애물-벽 틈이 이보다 좁으면 좁은 쪽
+    plan.gap_weight: 10.0   # 좁은 쪽 회피 페널티 (0 = 끔)
+    plan.gap_inflate: 0.1
+    plan.a_dev_max: 5.0
+    plan.a_dev_plan: 7.0
+    plan.a_brake: 7.0
+    plan.v_min: 1.5
+    plan.reanchor_dist: 0.3
+    plan.w_0: 500.0

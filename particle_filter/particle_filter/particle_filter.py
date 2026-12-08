@@ -157,6 +157,12 @@ class ParticleFiler(Node):
 
         self.last_sensor_success = False
 
+        # LiDAR 비정상 측정값 처리용
+        self.valid_lidar_angles = None
+        self.scan_geometry = None
+        self.MIN_VALID_BEAMS = 40
+        self.POS_INF_AS_MAX_RANGE = False
+
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
 
@@ -361,23 +367,55 @@ class ParticleFiler(Node):
         ls.ranges = ranges.tolist()
         self.pub_fake_scan.publish(ls)
 
-    def lidarCB(self, msg):
-        '''
-        Initializes reused buffers, and stores the relevant laser scanner data for later use.
-        '''
-        if not isinstance(self.laser_angles, np.ndarray):
-            self.get_logger().info('...Received first LiDAR message')
-            self.laser_angles = np.linspace(msg.angle_min, msg.angle_max, len(msg.ranges))
-            self.downsampled_angles = np.copy(self.laser_angles[0::self.ANGLE_STEP]).astype(np.float32)
-            self.viz_queries = np.zeros((self.downsampled_angles.shape[0],3), dtype=np.float32)
-            self.viz_ranges = np.zeros(self.downsampled_angles.shape[0], dtype=np.float32)
-            self.get_logger().info(str(self.downsampled_angles.shape[0]))
 
-        r = np.asarray(msg.ranges[::self.ANGLE_STEP], dtype=np.float32)
-        # Inf/NaN 처리: Inf는 최대거리로, NaN은 최대거리(또는 0)로 통일
-        r[~np.isfinite(r)] = self.MAX_RANGE_METERS
-        self.downsampled_ranges = r
+    def lidarCB(self, msg):
+
+        r = np.array(msg.ranges[::self.ANGLE_STEP], dtype=np.float32)
+
+        range_min = max(0.0, float(msg.range_min))
+        range_max = float(msg.range_max)
+
+        geometry = (len(msg.ranges), float(msg.angle_min), float(msg.angle_max), float(msg.angle_increment))
+
+        # 비정상적인 스캔 정보 검사
+        if (r.size < 2 or not np.all(np.isfinite(geometry[1:])) or geometry[3] == 0.0 
+                or not np.isfinite(msg.range_min) or not np.isfinite(range_max) or range_max <= range_min):
+            self.downsampled_ranges = np.empty(0, dtype=np.float32)
+            self.valid_lidar_angles = np.empty(0, dtype=np.float32)
+            return
+
+        # 최초 수신 또는 LiDAR 설정 변경 시 각도 배열 생성
+        if self.scan_geometry != geometry:
+            self.laser_angles = (msg.angle_min + np.arange(len(msg.ranges)) * msg.angle_increment)
+            self.downsampled_angles = np.copy(self.laser_angles[::self.ANGLE_STEP]).astype(np.float32)
+
+            self.viz_queries = np.zeros((len(self.downsampled_angles), 3), dtype=np.float32)
+            self.viz_ranges = np.zeros(len(self.downsampled_angles), dtype=np.float32)
+
+            self.scan_geometry = geometry
+
+            self.get_logger().info(f'LiDAR beams: {len(self.downsampled_angles)}')
+
+
+        # PF에서 사용할 최대 거리
+        cap = min(range_max, self.MAX_RANGE_METERS)
+
+        # +Inf를 최대 거리 미검출로 사용할 경우
+        if (self.POS_INF_AS_MAX_RANGE and range_max >= self.MAX_RANGE_METERS):
+            r[np.isposinf(r)] = cap
+
+        # 유효 측정값 검사
+        valid = (np.isfinite(r) & (r >= range_min) & (r <= range_max))
+        # TEMP: 유효 Beam 개수 확인
+        if np.count_nonzero(valid) < len(r):
+            self.get_logger().info(f'Valid beams: {np.count_nonzero(valid)}/{len(r)}')
+
+        # 유효 거리 및 대응 각도 저장
+        self.downsampled_ranges = np.ascontiguousarray(np.minimum(r[valid], cap), dtype=np.float32)
+        self.valid_lidar_angles = np.ascontiguousarray(self.downsampled_angles[valid], dtype=np.float32)
+
         self.lidar_initialized = True
+
 
     def odomCB(self, msg):
         '''
@@ -573,7 +611,7 @@ class ParticleFiler(Node):
             proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
             proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
 
-    def sensor_model(self, proposal_dist, obs, weights):
+    def sensor_model(self, proposal_dist, obs, weights, angles):
         '''
         This function computes a probablistic weight for each particle in the proposal distribution.
         These weights represent how probable each proposed (x,y,theta) pose is given the measured
@@ -614,7 +652,7 @@ class ParticleFiler(Node):
         elif self.RANGELIB_VAR == VAR_REPEAT_ANGLES_EVAL_SENSOR_ONE_SHOT:
             # log weight 계산으로 변경
             self.queries[:,:] = proposal_dist[:,:]
-            self.range_method.calc_range_repeat_angles_eval_log_sensor_model(self.queries, self.downsampled_angles, obs, weights)
+            self.range_method.calc_range_repeat_angles_eval_log_sensor_model(self.queries, angles, obs, weights)
             #np.power(self.weights, self.INV_SQUASH_FACTOR, self.weights)
             weights *= self.INV_SQUASH_FACTOR
 
@@ -711,7 +749,7 @@ class ParticleFiler(Node):
 
         return weights
 
-    def MCL(self, a, o):
+    def MCL(self, a, o, angles):
         '''
         Performs one step of Monte Carlo Localization.
             1. resample particle distribution to form the proposal distribution
@@ -739,7 +777,7 @@ class ParticleFiler(Node):
         # compute the sensor model
         # log weight으로 변경
         log_weights = np.empty(len(proposal_distribution),dtype=np.float64)
-        self.sensor_model(proposal_distribution, o, log_weights)
+        self.sensor_model(proposal_distribution, o, log_weights, angles)
         if self.SHOW_FINE_TIMING:
             t_sensor = time.time()
 
@@ -825,12 +863,18 @@ class ParticleFiler(Node):
                 self.iters += 1
 
                 t1 = time.time()
-                observation = np.copy(self.downsampled_ranges).astype(np.float32)
+                observation = self.downsampled_ranges
+                angles = self.valid_lidar_angles
+
                 action = np.copy(self.odometry_data)
                 self.odometry_data = np.zeros(3)
 
                 # run the MCL update algorithm
-                self.MCL(action, observation)
+                if len(observation) >= self.MIN_VALID_BEAMS:
+                    self.MCL(action, observation, angles)
+                else:
+                    self.motion_model(self.particles, action)
+                    self.last_sensor_success = False
 
                 # compute the expected value of the robot pose
                 self.inferred_pose = self.expected_pose()

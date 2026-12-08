@@ -15,6 +15,9 @@ state machine / local_planner 와의 약속 (adam_planner_node 와 동일)
   - 좌우 결정 유지(commit)는 플래너 안에서 하므로 last_switch_time 은 0.
   - 위치는 /car_state/pose (파티클 필터 추정값) 만 쓴다. GT 사용 없음.
 """
+import os
+for _v in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
+    os.environ.setdefault(_v, '1')   # numpy BLAS 스레드 폭주 방지 (다른 노드 CPU 확보)
 import math
 import time
 

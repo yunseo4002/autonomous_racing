@@ -201,6 +201,13 @@ class ParticleFiler(Node):
         self.last_rejected_beams = 0
         self.last_beam_rejection_ratio = 0.0
 
+        # adaptive particle count
+        # MAX_PARTICLES는 변경하지 않음
+        self.APC_ENABLED = True
+        self.APC_MIN_PARTICLES = max(1, int(np.ceil(self.MAX_PARTICLES * 0.70)))
+        self.APC_MEDIUM_PARTICLES = max(1, int(np.ceil(self.MAX_PARTICLES * 0.85)))
+        self.APC_REQUIRED_SCANS = 20
+
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
@@ -368,9 +375,10 @@ class ParticleFiler(Node):
 
         if self.particle_pub.get_subscription_count() > 0:
             # publish a downsampled version of the particle distribution to avoid a lot of latency
-            if self.MAX_PARTICLES > self.MAX_VIZ_PARTICLES:
+            n = len(self.particles)
+            if n > self.MAX_VIZ_PARTICLES:
                 # randomly downsample particles
-                proposal_indices = np.random.choice(self.particle_indices, self.MAX_VIZ_PARTICLES, p=self.weights)
+                proposal_indices = np.random.choice(n, self.MAX_VIZ_PARTICLES, p=self.weights)
                 # proposal_indices = np.random.choice(self.particle_indices, self.MAX_VIZ_PARTICLES)
                 self.publish_particles(self.particles[proposal_indices,:])
             else:
@@ -503,6 +511,7 @@ class ParticleFiler(Node):
             self.get_logger().info('RESET POSE')
             self.get_logger().info(str([self.inferred_pose[0], self.inferred_pose[1]]))
             self.state_lock.acquire()
+            self.particles = np.empty((self.MAX_PARTICLES, 3))
             self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
             self.particles[:,0] = self.inferred_pose[0] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
             self.particles[:,1] = self.inferred_pose[1] + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
@@ -529,6 +538,7 @@ class ParticleFiler(Node):
         self.get_logger().info('SETTING POSE')
         self.get_logger().info(str([pose.position.x, pose.position.y]))
         self.state_lock.acquire()
+        self.particles = np.empty((self.MAX_PARTICLES, 3))
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
         self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
         self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
@@ -556,7 +566,7 @@ class ParticleFiler(Node):
 
         Utils.map_to_world(permissible_states, self.map_info)
         self.particles = permissible_states
-        self.weights[:] = 1.0 / self.MAX_PARTICLES
+        self.weights = np.full(self.MAX_PARTICLES, 1.0 / self.MAX_PARTICLES, dtype=np.float64)
 
         self.last_valid_particle_ratio = None
         self.reset_localization_confidence()
@@ -663,11 +673,12 @@ class ParticleFiler(Node):
             self.local_deltas[:,0] = cosines*action[0] - sines*action[1]
             self.local_deltas[:,1] = sines*action[0] + cosines*action[1]
             self.local_deltas[:,2] = action[2]
-
+        
+            local_deltas = self.local_deltas[:n]
             proposal_dist[:,:] += self.local_deltas
-            proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-            proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-            proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+            proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=n)
+            proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=n)
+            proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=n)
 
     def valid_particle_mask(self, particles):
         # 일단 전부 무효 상태로 처리
@@ -807,6 +818,51 @@ class ParticleFiler(Node):
         else:
             self.get_logger().info('PLEASE SET rangelib_variant PARAM to 0-4')
 
+    def adaptive_particle_count(self):
+        current_n = len(self.particles)
+
+        if not self.APC_ENABLED:
+            return self.MAX_PARTICLES
+
+        # 이전 PF 갱신에서 처리한 LiDAR 관측 확인
+        stamp = self.last_confidence_scan_stamp
+        new_scan = (stamp is not None and stamp != self.apc_last_scan_stamp)
+
+        self.apc_last_scan_stamp = stamp
+
+        # Sensor Model 실패 시 or 신뢰도 LOW
+        if (not self.last_sensor_success or self.localization_confidence == 'LOW'):
+            self.apc_high_count = 0
+            return self.MAX_PARTICLES
+
+        # LiDAR 관측 최신성 검사
+        if self.confidence_scan_received_at is None:
+            self.apc_high_count = 0
+            return self.MAX_PARTICLES
+
+        scan_age = (time.monotonic() - self.confidence_scan_received_at)
+
+        if scan_age > self.CONF_MAX_SCAN_AGE:
+            self.apc_high_count = 0
+            return self.MAX_PARTICLES
+
+        # 높은 신뢰도가 지속되는 경우
+        if self.localization_confidence == 'HIGH':
+            if new_scan:
+                self.apc_high_count = min(self.apc_high_count + 1,self.APC_REQUIRED_SCANS)
+
+            if self.apc_high_count >= self.APC_REQUIRED_SCANS:
+                return self.APC_MIN_PARTICLES
+
+            return current_n
+
+        # 중간 신뢰도
+        self.apc_high_count = 0
+
+        if self.localization_confidence == 'MEDIUM':
+            return max(current_n, self.APC_MEDIUM_PARTICLES)
+
+        return self.MAX_PARTICLES
 
     def systematic_resample(self, weights, n=None):
         if n is None:
@@ -851,9 +907,13 @@ class ParticleFiler(Node):
         if self.SHOW_FINE_TIMING:
             t = time.time()
 
+
         # draw the proposal distribution from the old particles
         #proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
-        proposal_indices = self.systematic_resample(self.weights)
+        # Adaptive Particle Count 적용
+        target_n = self.adaptive_particle_count()
+        proposal_indices = self.systematic_resample(self.weights, target_n)
+
         proposal_distribution = self.particles[proposal_indices,:]
         if self.SHOW_FINE_TIMING:
             t_propose = time.time()
@@ -1172,6 +1232,9 @@ class ParticleFiler(Node):
         self.last_rejected_beams = 0
         self.last_beam_rejection_ratio = 0.0
 
+        self.apc_high_count = 0
+        self.apc_last_scan_stamp = None
+
         self.last_sensor_success = False
 
     def update_localization_confidence(self, pose, observation, angles):
@@ -1307,6 +1370,8 @@ class ParticleFiler(Node):
                 #        f'Sensor: {self.last_sensor_success} | '
                 #        f'Rejected: {self.last_rejected_beams}/{len(observation)} '
                 #        f'({self.last_beam_rejection_ratio * 100:.2f}%)'
+                #        f'Particles: {len(self.particles)}/{self.MAX_PARTICLES} | '
+                #        f'APC Count: {self.apc_high_count}'
                 #    )
 
                 # laser to base_link

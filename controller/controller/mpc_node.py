@@ -1,4 +1,5 @@
 import rclpy
+import cvxpy as cp
 import numpy as np
 import math
 from rclpy.node import Node
@@ -16,6 +17,10 @@ class MPCNode(Node):
         self.max_steer = 0.4
         self.max_accel = 3.0
         self.max_speed = 8.0
+        self.Q = np.diag([1.0, 1.0, 0.5, 0.5])
+        self.Qf = self.Q
+        self.R = np.diag([0.01, 1.0])
+        self.Rd = np.diag([0.01, 1.0])
         self.x = None
         self.y = None
         self.yaw = None
@@ -73,6 +78,61 @@ class MPCNode(Node):
             while ref[3, k] - self.yaw < -math.pi:
                 ref[3, k] += 2 * math.pi
         return ref
+    
+    # get_linear_model 함수는 티무르 담당
+    def get_linear_model(self, v, phi):
+        A = np.eye(4)
+        B = np.zeros((4, 2))
+        C = np.zeros(4)
+
+        A[0, 2] = self.DT * math.cos(phi)
+        A[0, 3] = self.DT * (-v * math.sin(phi))
+        A[1, 2] = self.DT * math.sin(phi)
+        A[1, 3] = self.DT * v * math.cos(phi)
+        
+        B[2, 0] = self.DT
+        B[3, 1] = self.DT * v / self.L
+
+        C[0] = self.DT * v * math.sin(phi) * phi
+        C[1] = -self.DT * v * math.cos(phi) * phi
+
+        return A, B, C
+
+    # solve_mpc 함수는 티무르 담당
+    def solve_mpc(self, ref):
+        z = cp.Variable((4, self.N + 1))
+        u = cp.Variable((2, self.N))
+        cost = 0
+        constraints = []
+
+        for k in range(self.N):
+            cost += cp.quad_form(u[:, k], self.R)
+
+            if k != 0:
+                cost += cp.quad_form(ref[:, k] - z[:, k], self.Q)
+            
+            A, B, C = self.get_linear_model(ref[2, k], ref[3, k])
+            constraints += [z[:, k + 1] == A @ z[:, k] + B @ u[:, k] + C]
+
+            if k < self.N - 1:
+                cost += cp.quad_form(u[:, k + 1] - u[:, k], self.Rd)
+
+        cost += cp.quad_form(ref[:, self.N] - z[:, self.N], self.Qf)
+        
+        x0 = np.array([self.x, self.y, self.v, self.yaw])
+        constraints += [z[:, 0] == x0]
+        constraints += [cp.abs(u[0, :]) <= self.max_accel]
+        constraints += [cp.abs(u[1, :]) <= self.max_steer]
+        constraints += [cp.abs(z[2, :]) <= self.max_speed]
+
+        prob = cp.Problem(cp.Minimize(cost), constraints)
+        prob.solve(solver=cp.OSQP, warm_start=True)
+
+        if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
+            return u.value[0, 0], u.value[1, 0]
+        else:
+            self.get_logger().warn(f"MPC failed: {prob.status}")
+            return 0.0, 0.0
 
     # control_loop 함수는 티무르 담당
     def control_loop(self):
@@ -80,15 +140,15 @@ class MPCNode(Node):
             return
         else:
             ref = self.get_reference()
-            self.get_logger().info(f"car=({self.x:.2f},{self.y:.2f}) "
-                                   f"ref0=({ref[0,0]:.2f},{ref[1,0]:.2f}) "
-                                   f"refN=({ref[0,-1]:.2f},{ref[1,-1]:.2f}) " 
-                                   f"v={ref[2,0]:.2f}")
+            a, delta = self.solve_mpc(ref)         
 
-        msg = AckermannDriveStamped()
-        msg.drive.steering_angle = 0.0
-        msg.drive.speed = 1.0
-        self.drive_pub.publish(msg)
+            msg = AckermannDriveStamped()
+            speed = self.v + a * self.DT
+            speed = np.clip(speed, 0.0, self.max_speed)
+            msg.drive.steering_angle = float(delta)
+            msg.drive.speed = float(speed)
+            self.get_logger().info(f"v={self.v:.2f} a={a:.2f} delta={delta:.3f} speed={speed:.2f}")
+            self.drive_pub.publish(msg)
 
 
 def main():

@@ -190,6 +190,17 @@ class ParticleFiler(Node):
         # 신뢰도 초기화
         self.reset_localization_confidence()
 
+        # Beam Rejection
+        self.BEAM_REJECTION_ENABLED = True
+        self.BR_SHORT_THRESHOLD = 0.35
+        self.BR_MAX_REJECT_RATIO = 0.35
+        self.BR_MIN_VALID_RATIO = 0.90
+        self.BR_MIN_REMAIN_AGREEMENT = 0.85
+
+        # Beam Rejection 결과
+        self.last_rejected_beams = 0
+        self.last_beam_rejection_ratio = 0.0
+
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
@@ -864,17 +875,19 @@ class ParticleFiler(Node):
             self.last_sensor_success = False
             return False
 
+        # Beam Rejection
+        sensor_o, sensor_angles = self.beam_rejection(a, o, angles)
 
         # compute the sensor model
         # log weight으로 변경
         if n_valid == n_total:
             log_weights = np.empty(len(proposal_distribution),dtype=np.float64)
-            self.sensor_model(proposal_distribution, o, log_weights, angles)
+            self.sensor_model(proposal_distribution, sensor_o, log_weights, sensor_angles)
         else:
             log_weights = np.full(n_total, -np.inf, dtype=np.float64)
             valid_log_weights = np.empty(n_valid, dtype=np.float64)
 
-            self.sensor_model(proposal_distribution[valid], o, valid_log_weights, angles)
+            self.sensor_model(proposal_distribution[valid], sensor_o, valid_log_weights, sensor_angles)
 
             log_weights[valid] = valid_log_weights
 
@@ -988,6 +1001,37 @@ class ParticleFiler(Node):
 
         return pose
 
+    def predict_scan_ranges(self, pose, angles):
+        n_beams = len(angles)
+
+        if n_beams == 0:
+            return None
+
+        # 추정 위치 및 각도 검증
+        if not np.all(np.isfinite(pose)) or not np.all(np.isfinite(angles)):
+            return None
+
+        if not self.valid_particle_mask(pose.reshape(1, 3))[0]:
+            return None
+
+        # Beam별 탐색 위치 및 방향 설정
+        queries = np.empty((n_beams, 3), dtype=np.float32)
+        queries[:, 0] = pose[0]
+        queries[:, 1] = pose[1]
+        queries[:, 2] = pose[2] + angles
+
+        # 지도 기반 예상 거리 계산
+        predicted_ranges = np.empty(n_beams, dtype=np.float32)
+        self.range_method.calc_range_many(queries, predicted_ranges)
+
+        # 예상 거리 검증
+        if not np.all(np.isfinite(predicted_ranges)) or np.any(predicted_ranges < 0.0):
+            return None
+
+        # 최대 측정 거리 제한
+        np.minimum(predicted_ranges, self.confidence_range_cap, out=predicted_ranges)
+
+        return predicted_ranges
 
     def calculate_scan_agreement(self, pose, observation, angles):
         # 유효 LiDAR Beam 확인
@@ -999,36 +1043,11 @@ class ParticleFiler(Node):
         if n_beams != len(angles):
             return np.nan, np.nan
 
-        # 추정 위치 검증
-        if not np.all(np.isfinite(pose)):
-            return np.nan, np.nan
-
-        pose_array = pose.reshape(1, 3)
-
-        if not self.valid_particle_mask(pose_array)[0]:
-            return np.nan, np.nan
-
-        # 추정 위치에서 각 Beam의 탐색 방향 설정
-        queries = np.empty((n_beams, 3), dtype=np.float32)
-
-        queries[:, 0] = pose[0]
-        queries[:, 1] = pose[1]
-        queries[:, 2] = pose[2] + angles
-
         # 지도 기반 예상 거리 계산
-        predicted_ranges = np.empty(n_beams, dtype=np.float32)
+        predicted_ranges = self.predict_scan_ranges(pose, angles)
 
-        self.range_method.calc_range_many(queries, predicted_ranges)
-
-        # 예상 거리 검증
-        if not np.all(np.isfinite(predicted_ranges)):
+        if predicted_ranges is None:
             return np.nan, np.nan
-
-        if np.any(predicted_ranges < 0.0):
-            return np.nan, np.nan
-
-        # 실제 관측과 동일한 최대 거리 적용
-        np.minimum(predicted_ranges, self.confidence_range_cap, out=predicted_ranges)
 
         # 실제 거리와 예상 거리의 차이
         errors = np.abs(observation - predicted_ranges)
@@ -1041,6 +1060,103 @@ class ParticleFiler(Node):
 
         return float(agreement), median_error
 
+
+    def beam_rejection(self, action, observation, angles):
+        # 활성화 조건 검사
+        if not self.BEAM_REJECTION_ENABLED:
+            return observation, angles
+
+        if self.RANGELIB_VAR != VAR_REPEAT_ANGLES_EVAL_SENSOR_ONE_SHOT:
+            return observation, angles
+
+        if self.localization_confidence not in ('HIGH', 'MEDIUM'):
+            return observation, angles
+
+        if not self.last_sensor_success:
+            return observation, angles
+
+        # 위치 추정 안정성 검사
+        if self.last_valid_particle_ratio is None:
+            return observation, angles
+
+        if not np.all(np.isfinite([self.position_std, self.yaw_std, self.scan_agreement, self.last_valid_particle_ratio])):
+            return observation, angles
+
+        if (self.position_std > self.CONF_POS_HIGH or self.yaw_std > self.CONF_YAW_HIGH
+                or self.scan_agreement < self.CONF_SCAN_LOW or self.last_valid_particle_ratio < self.BR_MIN_VALID_RATIO):
+            return observation, angles
+
+        # LiDAR 관측 최신성 검사
+        if self.confidence_scan_received_at is None:
+            return observation, angles
+
+        scan_age = (time.monotonic() - self.confidence_scan_received_at)
+
+        if scan_age > self.CONF_MAX_SCAN_AGE:
+            return observation, angles
+
+        # Beam 개수 검사
+        n_beams = len(observation)
+
+        if n_beams < self.MIN_VALID_BEAMS or n_beams != len(angles):
+            return observation, angles
+
+        # 대표 위치 계산
+        pose = self.expected_pose()
+
+        c = np.cos(pose[2])
+        s = np.sin(pose[2])
+
+        pose[0] += c * action[0] - s * action[1]
+        pose[1] += s * action[0] + c * action[1]
+        pose[2] += action[2]
+        pose[2] = (pose[2] + np.pi) % (2 * np.pi) - np.pi
+
+        # 지도 기반 예상 거리 계산
+        predicted_ranges = self.predict_scan_ranges(pose, angles)
+
+        if predicted_ranges is None:
+            return observation, angles
+
+        # 거리 차이 계산
+        residuals = predicted_ranges - observation
+
+        # 빔 제거 전 관측 일치도 확인
+        matched = np.abs(residuals) <= self.CONF_SCAN_TOLERANCE
+
+        if np.count_nonzero(matched) / n_beams < self.CONF_SCAN_LOW:
+            return observation, angles
+
+        # 제거할 Beam 선정
+        reject = residuals > self.BR_SHORT_THRESHOLD
+
+        n_rejected = np.count_nonzero(reject)
+
+        if n_rejected == 0:
+            return observation, angles
+
+        # Beam 과제거 방지
+        reject_ratio = n_rejected / n_beams
+        n_remaining = n_beams - n_rejected
+
+        if reject_ratio > self.BR_MAX_REJECT_RATIO or n_remaining < self.MIN_VALID_BEAMS:
+            return observation, angles
+
+        # 남은 Beam의 관측 일치도 확인
+        keep = ~reject
+
+        remaining_agreement = (np.count_nonzero(matched[keep]) / n_remaining)
+
+        if remaining_agreement < self.BR_MIN_REMAIN_AGREEMENT:
+            return observation, angles
+
+        # Beam Rejection 결과 저장 및 거리와 각도 반환
+        self.last_rejected_beams = n_rejected
+        self.last_beam_rejection_ratio = reject_ratio
+
+        return (np.ascontiguousarray(observation[keep], dtype=np.float32), np.ascontiguousarray(angles[keep], dtype=np.float32))
+
+
     def reset_localization_confidence(self):
         self.localization_confidence = 'LOW'
 
@@ -1052,6 +1168,9 @@ class ParticleFiler(Node):
 
         self.confidence_high_count = 0
         self.last_confidence_scan_stamp = self.confidence_scan_stamp
+
+        self.last_rejected_beams = 0
+        self.last_beam_rejection_ratio = 0.0
 
         self.last_sensor_success = False
 
@@ -1107,7 +1226,8 @@ class ParticleFiler(Node):
         high = (self.position_std <= self.CONF_POS_HIGH and self.yaw_std <= self.CONF_YAW_HIGH
                 and self.scan_agreement >= self.CONF_SCAN_HIGH and self.last_valid_particle_ratio >= self.CONF_VALID_HIGH)
         # 신뢰도가 낮을 조건
-        low = (self.position_std > self.CONF_POS_LOW or self.yaw_std > self.CONF_YAW_LOW or self.scan_agreement < self.CONF_SCAN_LOW)
+        low = (self.position_std > self.CONF_POS_LOW or self.yaw_std > self.CONF_YAW_LOW
+                or self.scan_agreement < self.CONF_SCAN_LOW)
 
         # 최종 신뢰도 판단
         if low:
@@ -1151,6 +1271,10 @@ class ParticleFiler(Node):
                 action = np.copy(self.odometry_data)
                 self.odometry_data = np.zeros(3)
 
+                # Beam Rejection 결과 초기화
+                self.last_rejected_beams = 0
+                self.last_beam_rejection_ratio = 0.0
+
                 # run the MCL update algorithm
                 if len(observation) >= self.MIN_VALID_BEAMS:
                     updated = self.MCL(action, observation, angles)
@@ -1168,7 +1292,8 @@ class ParticleFiler(Node):
                 # 위치 추정 신뢰도 확인
                 self.update_localization_confidence(self.inferred_pose, observation, angles)
 
-                # 위치 추정 신뢰도 확인 로그 띄우기
+
+                # 위치 추정 신뢰도 및 Beam Rejection 실시간 로그
                 #if self.iters % 10 == 0:
                 #    self.get_logger().info(
                 #        f'Confidence: {self.localization_confidence} | '
@@ -1179,7 +1304,9 @@ class ParticleFiler(Node):
                 #        f'Valid: {self.last_valid_particle_ratio * 100:.2f}% | '
                 #        f'Age: {self.confidence_scan_age * 1000:.1f} ms | '
                 #        f'Count: {self.confidence_high_count} | '
-                #        f'Sensor: {self.last_sensor_success}'
+                #        f'Sensor: {self.last_sensor_success} | '
+                #        f'Rejected: {self.last_rejected_beams}/{len(observation)} '
+                #        f'({self.last_beam_rejection_ratio * 100:.2f}%)'
                 #    )
 
                 # laser to base_link

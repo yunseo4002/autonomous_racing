@@ -1,3 +1,4 @@
+import time
 import rclpy
 import cvxpy as cp
 import numpy as np
@@ -12,15 +13,15 @@ class MPCNode(Node):
     def __init__(self):
         super().__init__('mpc_node')
         self.N = 10
-        self.DT = 0.05
+        self.DT = 0.1
         self.L = 0.33
         self.max_steer = 0.4
         self.max_accel = 3.0
         self.max_speed = 8.0
-        self.Q = np.diag([1.0, 1.0, 0.5, 0.5])
+        self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
         self.Qf = self.Q
-        self.R = np.diag([0.01, 1.0])
-        self.Rd = np.diag([0.01, 1.0])
+        self.R = np.diag([0.01, 0.01])
+        self.Rd = np.diag([0.01, 5.0])
         self.x = None
         self.y = None
         self.yaw = None
@@ -100,6 +101,7 @@ class MPCNode(Node):
 
     # solve_mpc 함수는 티무르 담당
     def solve_mpc(self, ref):
+        t0 = time.time()
         z = cp.Variable((4, self.N + 1))
         u = cp.Variable((2, self.N))
         cost = 0
@@ -111,7 +113,7 @@ class MPCNode(Node):
             if k != 0:
                 cost += cp.quad_form(ref[:, k] - z[:, k], self.Q)
             
-            A, B, C = self.get_linear_model(ref[2, k], ref[3, k])
+            A, B, C = self.get_linear_model(max(self.v, 0.5), ref[3, k])
             constraints += [z[:, k + 1] == A @ z[:, k] + B @ u[:, k] + C]
 
             if k < self.N - 1:
@@ -127,6 +129,7 @@ class MPCNode(Node):
 
         prob = cp.Problem(cp.Minimize(cost), constraints)
         prob.solve(solver=cp.OSQP, warm_start=True)
+        self.get_logger().info(f"solve {(time.time() - t0) * 1000:.0f} ms")
 
         if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
             return u.value[0, 0], u.value[1, 0]

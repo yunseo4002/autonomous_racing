@@ -77,6 +77,8 @@ class LocalPlanner:
             max_obstacles=6,       # obstacles considered at once in the horizon
             margin_levels=(1.0, 0.6, 0.3),   # margin scaling tried in order
             level_speed=(99.0, 4.0, 2.5),    # speed cap that goes with each level [m/s]
+            wall_relax=0.4,        # before shrinking the obstacle margin, shrink the wall margin to this
+            cut_gain=0.15,         # [m per 1/m] extra obstacle margin when passing on the outside of a curve
         )
         if params:
             p.update(params)
@@ -136,6 +138,16 @@ class LocalPlanner:
             if i1 >= i0:
                 cand.append((rel_lo, ob, slice(i0, i1 + 1)))
         cand.sort(key=lambda c: c[0])
+
+        def taper(rel, ob, seg):
+            # 1 along the obstacle and while the car body can still overlap it (half the
+            # car length), then down to 0 at the end of the s padding. A hard full-width
+            # box over the whole padding made the corridor infeasible where the track
+            # narrows just after an obstacle (berlin hairpin), and the fallback then
+            # shrank the margin at the obstacle itself to 30 %.
+            si = np.arange(seg.start, seg.stop) * p['ds']
+            e = np.maximum(np.maximum(rel - si, si - (rel + ob.s_hi - ob.s_lo)), 0.0)
+            return 1.0 - np.clip((e - 0.5 * p['car_length']) / max(p['obs_s_pad'], 1e-3), 0.0, 1.0)
         cand = cand[:p['max_obstacles']]
 
         # QP pieces shared by all side combinations
@@ -200,20 +212,28 @@ class LocalPlanner:
 
         # ---- solve; relax step by step if infeasible:
         #   evasive-acceleration limit -> smaller margins (each with a lower speed cap)
-        levels = [(1.0, True, 99.0), (1.0, False, p['level_speed'][1])]
-        levels += [(sc, False, cap) for sc, cap in zip(p['margin_levels'][1:], p['level_speed'][1:])]
+        # (obstacle margin scale, wall margin scale, evasive-acceleration limit, speed cap)
+        # the wall margin is given up first: a controller cutting a corner moves the car
+        # away from the outer wall and towards an obstacle on the inside
+        levels = [(1.0, 1.0, True, 99.0), (1.0, 1.0, False, p['level_speed'][1]),
+                  (1.0, p['wall_relax'], False, p['level_speed'][1])]
+        levels += [(sc, sc, False, cap) for sc, cap in zip(p['margin_levels'][1:], p['level_speed'][1:])]
         best = None
         level_cap = 99.0
-        for scale, use_dev, cap in levels:
+        for scale, wscale, use_dev, cap in levels:
             need = hw + p['obs_margin'] * scale
-            wall = p['wall_margin'] * scale
+            wall = p['wall_margin'] * wscale
             lb = np.minimum(lb0 - (p['wall_margin'] - wall), 0.0)
             ub = np.maximum(ub0 + (p['wall_margin'] - wall), 0.0)
             for side, (rel, ob, seg) in zip(combo, cand):
+                tp = taper(rel, ob, seg)
+                # passing on the outside of a curve (obstacle on the inside): a tracking
+                # controller cuts towards the inside, i.e. towards the obstacle
+                cut = p['cut_gain'] * np.maximum(-side * k_line[seg], 0.0) * scale
                 if side == 1:
-                    lb[seg] = np.maximum(lb[seg], ob.d_hi + need)
+                    lb[seg] = np.maximum(lb[seg], ob.d_hi + (need + cut) * tp)
                 else:
-                    ub[seg] = np.minimum(ub[seg], ob.d_lo - need)
+                    ub[seg] = np.minimum(ub[seg], ob.d_lo - (need + cut) * tp)
             if np.any(lb[2:] > ub[2:]):
                 continue
             lb[0], ub[0] = d0, d0
@@ -231,11 +251,12 @@ class LocalPlanner:
             # box problem with the smallest margins, crawl
             need = hw + p['obs_margin'] * p['margin_levels'][-1]
             lb, ub = lb0.copy(), ub0.copy()
-            for side, (_, ob, seg) in zip(combo, cand):
+            for side, (rel, ob, seg) in zip(combo, cand):
+                tp = taper(rel, ob, seg)
                 if side == 1:
-                    lb[seg] = np.maximum(lb[seg], ob.d_hi + need)
+                    lb[seg] = np.maximum(lb[seg], ob.d_hi + need * tp)
                 else:
-                    ub[seg] = np.minimum(ub[seg], ob.d_lo - need)
+                    ub[seg] = np.minimum(ub[seg], ob.d_lo - need * tp)
                 blocked[seg] |= lb[seg] > ub[seg]
             lb[0], ub[0] = d0, d0
             lb[1], ub[1] = -1e6, 1e6
@@ -244,7 +265,9 @@ class LocalPlanner:
                 blocked[:] = True     # infeasible curvature: slow down along the horizon
         else:
             d, lb, ub = best
-        self.side = {ob.id: sd for sd, (_, ob, _) in zip(combo, cand)}
+        present = {ob.id for ob in obstacles}
+        self.side = {**{k: sd for k, sd in self.side.items() if k in present},
+                     **{ob.id: sd for sd, (_, ob, _) in zip(combo, cand)}}
         self.last_d = d
         self.last_s0 = s_car
 
@@ -270,3 +293,4 @@ class LocalPlanner:
         v = np.maximum(v, p['v_min'])
         return dict(s=tr.wrap_s(s), d=d, x=x, y=y, psi=psi, kappa=kappa, v=v,
                     lb=lb, ub=ub, blocked=bool(blocked.any()))
+

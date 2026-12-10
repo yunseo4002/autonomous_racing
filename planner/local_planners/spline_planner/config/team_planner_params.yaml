@@ -9,7 +9,7 @@ spliner_node:
     plan.car_width: 0.26
     plan.car_length: 0.58
     plan.wall_margin: 0.22   # 벽 여유
-    plan.obs_margin: 0.32   # 장애물 옆 여유 (+ 차폭/2)
+    plan.obs_margin: 0.28   # 장애물 옆 여유 (+ 차폭/2)
     plan.obs_s_pad: 0.5
     plan.w_ref: 1.0
     plan.w_d1: 8.0
@@ -34,3 +34,5 @@ spliner_node:
     plan.v_min: 1.5
     plan.reanchor_dist: 0.3
     plan.w_0: 500.0
+    plan.wall_relax: 0.4    # 좁을 때 장애물 여유보다 벽 여유를 먼저 이 배율로 줄임
+    plan.cut_gain: 0.15     # 코너 바깥으로 돌 때 곡률(1/m)당 장애물 여유 추가 [m]

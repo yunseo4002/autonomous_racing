@@ -12,7 +12,7 @@ from f110_msgs.msg import WpntArray
 class MPCNode(Node):
     def __init__(self):
         super().__init__('mpc_node')
-        self.N = 10
+        self.N = 15
         self.DT = 0.1
         self.L = 0.33
         self.max_steer = 0.4

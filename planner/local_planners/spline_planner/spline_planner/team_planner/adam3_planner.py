@@ -119,6 +119,7 @@ class Adam3Planner:
         self.trajectory = (params or {}).get('trajectory', 'qp')
         self.qp = LocalPlanner(track, params)
         self.sides_mem = {}
+        self.sticky = set()      # obstacles that stay threats until passed
 
     # ------------------------------------------------------------------ helpers
     def _prev_d(self, s_car):
@@ -150,8 +151,12 @@ class Adam3Planner:
                 continue
             near_path = np.min(b.dist(ref_s, ref_d, 0.5 * self.p['car_length'])) <= alpha
             ttc_ok = b.s_lo <= max(self.p['beta'] * v, self.p['r_min'])
-            if near_path and ttc_ok:
+            # once an obstacle is a threat it stays one until it is passed: otherwise the
+            # avoidance path itself clears it (near_path false) and the mode flickered
+            # between avoidance and driving every cycle, moving the path by ~15 cm
+            if (near_path and ttc_ok) or b.id in self.sticky:
                 out.append(b)
+        self.sticky = {b.id for b in out}
         return out
 
     def _layers(self, boxes):
@@ -433,7 +438,9 @@ class Adam3Planner:
                     if old is not None and b.s_lo < p['commit_dist'] + p['commit_time'] * v:
                         side = old
                     sides[b.id] = side
-                self.sides_mem = {k: sd for k, sd in sides.items()}
+                # keep memory of obstacles still seen (a threat can drop out for a cycle)
+                present = {o.id for o in obstacles}
+                self.sides_mem = {**{k: sd for k, sd in self.sides_mem.items() if k in present}, **sides}
                 L_min = float(s_grid[-1])
             out = self.qp.plan(s_car, d_car, epsi, v_car, obstacles, forced_sides=sides,
                                L_min=L_min)
@@ -457,3 +464,4 @@ class Adam3Planner:
         v_prof = np.maximum(v_prof, p['v_min'])
         return dict(s=tr.wrap_s(s_abs), d=d, x=x, y=y, psi=psi, kappa=kappa, v=v_prof,
                     lb=lb, ub=ub, blocked=blocked)
+

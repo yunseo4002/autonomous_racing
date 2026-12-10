@@ -19,11 +19,12 @@ class MPCNode(Node):
         self.max_accel = 3.0
         self.max_speed = 8.0
         self.max_dsteer = 3.2
+        self.v_scale = 1.0
         self.last_delta = 0.0
         self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
         self.Qf = self.Q
         self.R = np.diag([0.01, 0.01])
-        self.Rd = np.diag([0.01, 5.0])
+        self.Rd = np.diag([0.01, 8.0])
 
         self.build_mpc()
 
@@ -71,10 +72,10 @@ class MPCNode(Node):
         for k in range(self.N + 1):
             ref[0, k] = xs[idx]
             ref[1, k] = ys[idx]
-            ref[2, k] = vs[idx]
+            ref[2, k] = vs[idx] * self.v_scale
             ref[3, k] = psis[idx]
 
-            pos += vs[idx] * self.DT / 0.1
+            pos += vs[idx] * self.v_scale * self.DT / 0.1
 
             idx = min(int(round(pos)), len(xs) -1)
 

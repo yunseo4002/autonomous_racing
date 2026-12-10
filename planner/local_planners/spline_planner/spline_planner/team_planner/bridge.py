@@ -32,6 +32,7 @@ PLAN_DEFAULTS = dict(
     commit_dist=2.0, commit_time=0.8, speed_scale=1.0, a_lat_max=8.0,
     narrow_width=1.0, gap_weight=10.0, gap_inflate=0.1,
     a_dev_max=5.0, a_dev_plan=7.0, a_brake=7.0, v_min=1.5, reanchor_dist=0.30, w_0=500.0,
+    wall_relax=0.4, cut_gain=0.15,
 )
 
 
@@ -92,8 +93,39 @@ class TeamPlannerBridge:
         self.track.vx = np.interp(self.track.s, np.r_[ts - self.track.length, ts, ts + self.track.length],
                                   np.r_[v, v, v])
 
+    # obstacle id matching: the original perception can give the same static obstacle a
+    # new id from frame to frame. The planner keeps its chosen passing side per id, so an
+    # id change made it decide again close to the obstacle and sometimes flip to the
+    # narrow side. Ids are therefore assigned here by position.
+    MATCH_S, MATCH_D, KEEP_CYCLES = 0.8, 0.45, 60
+
+    MAX_HALF = 0.4   # cap on remembered half size [m]
+
+    def _stable_id(self, s_c, d_c, used):
+        L = self.track.length
+        best, best_cost = None, 1e9
+        for t in self._tracks:
+            if t['id'] in used:
+                continue
+            ds = abs((s_c - t['s'] + 0.5 * L) % L - 0.5 * L)
+            dd = abs(d_c - t['d'])
+            if ds < self.MATCH_S and dd < self.MATCH_D and ds + dd < best_cost:
+                best, best_cost = t, ds + dd
+        if best is None:
+            self._next_id += 1
+            best = {'id': self._next_id, 's': s_c, 'd': d_c, 'miss': 0}
+            self._tracks.append(best)
+        else:   # follow slowly, the estimate of a static obstacle jitters
+            best['s'] = float(np.mod(best['s'] + 0.3 * ((s_c - best['s'] + 0.5 * L) % L - 0.5 * L), L))
+            best['d'] += 0.3 * (d_c - best['d'])
+            best['miss'] = 0
+        used.add(best['id'])
+        return best
+
     def convert_obstacles(self, obstacles):
-        out = []
+        if not hasattr(self, '_tracks'):
+            self._tracks, self._next_id = [], 0
+        out, used = [], set()
         for o in obstacles:
             g = lambda k: (o[k] if isinstance(o, dict) else getattr(o, k))
             s0 = float(self.gb_to_track_s(g('s_start')))
@@ -102,7 +134,19 @@ class TeamPlannerBridge:
             if length > 3.0:              # s_end before s_start by noise
                 length = 0.05
             d_lo, d_hi = sorted((float(g('d_right')), float(g('d_left'))))
-            out.append(_Obs(int(g('id')), s0, length, d_lo, d_hi))
+            t = self._stable_id(float(np.mod(s0 + 0.5 * length, self.track.length)),
+                                0.5 * (d_lo + d_hi), used)
+            # the original perception sometimes reports a static obstacle as a point
+            # (size 0.01) for a few frames; the path then moved towards it and could not
+            # get out again in time (berlin hairpin bag). Keep the largest size seen.
+            t['hl'] = min(max(t.get('hl', 0.0), 0.5 * length), self.MAX_HALF)
+            t['hd'] = min(max(t.get('hd', 0.0), 0.5 * (d_hi - d_lo)), self.MAX_HALF)
+            s0 = float(np.mod(t['s'] - t['hl'], self.track.length))
+            out.append(_Obs(t['id'], s0, 2.0 * t['hl'], t['d'] - t['hd'], t['d'] + t['hd']))
+        for t in self._tracks:
+            if t['id'] not in used:
+                t['miss'] += 1
+        self._tracks = [t for t in self._tracks if t['miss'] <= self.KEEP_CYCLES]
         return out
 
     # ------------------------------------------------------------------ plan
@@ -170,3 +214,4 @@ class TeamPlannerBridge:
 
 def as_ns(d):
     return SimpleNamespace(**d)
+

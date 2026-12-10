@@ -19,6 +19,8 @@ class MPCNode(Node):
         self.max_accel = 3.0
         self.max_speed = 8.0
         self.max_dsteer = 3.2
+        self.avoid_scale = 0.6
+        self.avoid_d = 0.1
         self.v_scale = 1.0
         self.last_delta = 0.0
         self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
@@ -64,6 +66,12 @@ class MPCNode(Node):
         ys = np.array([w.y_m for w in self.wpnts])
         vs = np.array([w.vx_mps for w in self.wpnts])
         psis = np.array([w.psi_rad for w in self.wpnts])
+        ds = np.array([abs(w.d_m) for w in self.wpnts])
+
+        if ds.max() > self.avoid_d:
+            scale = self.v_scale * self.avoid_scale
+        else:
+            scale = self.v_scale
 
         idx = int(np.argmin((xs - self.x)**2 + (ys - self.y)**2))
         ref = np.zeros((4, self.N + 1))
@@ -72,10 +80,10 @@ class MPCNode(Node):
         for k in range(self.N + 1):
             ref[0, k] = xs[idx]
             ref[1, k] = ys[idx]
-            ref[2, k] = vs[idx] * self.v_scale
+            ref[2, k] = vs[idx] * scale
             ref[3, k] = psis[idx]
 
-            pos += vs[idx] * self.v_scale * self.DT / 0.1
+            pos += vs[idx] * scale * self.DT / 0.1
 
             idx = min(int(round(pos)), len(xs) -1)
 

@@ -22,6 +22,9 @@ class MPCNode(Node):
         self.Qf = self.Q
         self.R = np.diag([0.01, 0.01])
         self.Rd = np.diag([0.01, 5.0])
+
+        self.build_mpc()
+
         self.x = None
         self.y = None
         self.yaw = None
@@ -99,42 +102,59 @@ class MPCNode(Node):
 
         return A, B, C
 
-    # solve_mpc 함수는 티무르 담당
-    def solve_mpc(self, ref):
-        t0 = time.time()
-        z = cp.Variable((4, self.N + 1))
-        u = cp.Variable((2, self.N))
+    # build_mpc 함수는 티무르 담당
+    def build_mpc(self):
+        self.z = cp.Variable((4, self.N + 1))
+        self.u = cp.Variable((2, self.N))
+
+        self.x0_p = cp.Parameter(4)
+        self.ref_p = cp.Parameter((4, self.N + 1))
+        self.A_p = [cp.Parameter((4, 4)) for _ in range(self.N)]
+        self.B_p = [cp.Parameter((4, 2)) for _ in range(self.N)]
+        self.C_p = [cp.Parameter(4) for _ in range(self.N)]
+        
         cost = 0
         constraints = []
 
         for k in range(self.N):
-            cost += cp.quad_form(u[:, k], self.R)
+            cost += cp.quad_form(self.u[:, k], self.R)
 
             if k != 0:
-                cost += cp.quad_form(ref[:, k] - z[:, k], self.Q)
+                cost += cp.quad_form(self.ref_p[:, k] - self.z[:, k], self.Q)
             
-            A, B, C = self.get_linear_model(max(self.v, 0.5), ref[3, k])
-            constraints += [z[:, k + 1] == A @ z[:, k] + B @ u[:, k] + C]
+            constraints += [self.z[:, k + 1] == self.A_p[k] @ self.z[:, k] + self.B_p[k] @ self.u[:, k] + self.C_p[k]]
 
             if k < self.N - 1:
-                cost += cp.quad_form(u[:, k + 1] - u[:, k], self.Rd)
+                cost += cp.quad_form(self.u[:, k + 1] - self.u[:, k], self.Rd)
 
-        cost += cp.quad_form(ref[:, self.N] - z[:, self.N], self.Qf)
+        cost += cp.quad_form(self.ref_p[:, self.N] - self.z[:, self.N], self.Qf)
         
-        x0 = np.array([self.x, self.y, self.v, self.yaw])
-        constraints += [z[:, 0] == x0]
-        constraints += [cp.abs(u[0, :]) <= self.max_accel]
-        constraints += [cp.abs(u[1, :]) <= self.max_steer]
-        constraints += [cp.abs(z[2, :]) <= self.max_speed]
+        constraints += [self.z[:, 0] == self.x0_p]
+        constraints += [cp.abs(self.u[0, :]) <= self.max_accel]
+        constraints += [cp.abs(self.u[1, :]) <= self.max_steer]
+        constraints += [cp.abs(self.z[2, :]) <= self.max_speed]
 
-        prob = cp.Problem(cp.Minimize(cost), constraints)
-        prob.solve(solver=cp.OSQP, warm_start=True)
+        self.prob = cp.Problem(cp.Minimize(cost), constraints)
+
+    # solve_mpc 함수는 티무르 담당
+    def solve_mpc(self, ref):
+        t0 = time.time()
+        self.x0_p.value = np.array([self.x, self.y, self.v, self.yaw])
+        self.ref_p.value = ref
+
+        for k in range(self.N):
+            A, B, C = self.get_linear_model(max(self.v, 0.5), ref[3, k])
+            self.A_p[k].value = A
+            self.B_p[k].value = B
+            self.C_p[k].value = C
+
+        self.prob.solve(solver=cp.OSQP, warm_start=True)
         self.get_logger().info(f"solve {(time.time() - t0) * 1000:.0f} ms")
 
-        if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
-            return u.value[0, 0], u.value[1, 0]
+        if self.prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
+            return self.u.value[0, 0], self.u.value[1, 0]
         else:
-            self.get_logger().warn(f"MPC failed: {prob.status}")
+            self.get_logger().warn(f"MPC failed: {self.prob.status}")
             return 0.0, 0.0
 
     # control_loop 함수는 티무르 담당

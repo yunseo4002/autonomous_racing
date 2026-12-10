@@ -18,6 +18,8 @@ class MPCNode(Node):
         self.max_steer = 0.4
         self.max_accel = 3.0
         self.max_speed = 8.0
+        self.max_dsteer = 3.2
+        self.last_delta = 0.0
         self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
         self.Qf = self.Q
         self.R = np.diag([0.01, 0.01])
@@ -109,6 +111,7 @@ class MPCNode(Node):
 
         self.x0_p = cp.Parameter(4)
         self.ref_p = cp.Parameter((4, self.N + 1))
+        self.delta_prev_p = cp.Parameter()
         self.A_p = [cp.Parameter((4, 4)) for _ in range(self.N)]
         self.B_p = [cp.Parameter((4, 2)) for _ in range(self.N)]
         self.C_p = [cp.Parameter(4) for _ in range(self.N)]
@@ -126,9 +129,11 @@ class MPCNode(Node):
 
             if k < self.N - 1:
                 cost += cp.quad_form(self.u[:, k + 1] - self.u[:, k], self.Rd)
+                constraints += [cp.abs(self.u[1, k + 1] - self.u[1, k]) <= self.max_dsteer * self.DT] 
 
         cost += cp.quad_form(self.ref_p[:, self.N] - self.z[:, self.N], self.Qf)
         
+        constraints += [cp.abs(self.u[1, 0] - self.delta_prev_p) <= self.max_dsteer * self.DT]
         constraints += [self.z[:, 0] == self.x0_p]
         constraints += [cp.abs(self.u[0, :]) <= self.max_accel]
         constraints += [cp.abs(self.u[1, :]) <= self.max_steer]
@@ -139,6 +144,7 @@ class MPCNode(Node):
     # solve_mpc 함수는 티무르 담당
     def solve_mpc(self, ref):
         t0 = time.time()
+        self.delta_prev_p.value = self.last_delta
         self.x0_p.value = np.array([self.x, self.y, self.v, self.yaw])
         self.ref_p.value = ref
 
@@ -147,15 +153,16 @@ class MPCNode(Node):
             self.A_p[k].value = A
             self.B_p[k].value = B
             self.C_p[k].value = C
-
+        
         self.prob.solve(solver=cp.OSQP, warm_start=True)
         self.get_logger().info(f"solve {(time.time() - t0) * 1000:.0f} ms")
 
         if self.prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
+            self.last_delta = self.u.value[1, 0]
             return self.u.value[0, 0], self.u.value[1, 0]
         else:
             self.get_logger().warn(f"MPC failed: {self.prob.status}")
-            return 0.0, 0.0
+            return 0.0, self.last_delta
 
     # control_loop 함수는 티무르 담당
     def control_loop(self):

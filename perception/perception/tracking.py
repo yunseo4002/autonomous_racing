@@ -348,7 +348,7 @@ class StaticDynamic(Node):
         # 정적장애물에 대한 로직이 추가로 필요할 때 true로 변경 (일단은 동적 장애물에 대한 로직만 필요하다고 판단하여 false로 설정)
         # self.publish_static = True
         self.publish_static = True
-        self.noMemoryMode = False
+        self.noMemoryMode = True
 
         # ------------ Variables ------------
         # === Obstacle Variables

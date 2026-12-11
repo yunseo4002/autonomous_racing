@@ -31,6 +31,8 @@ import time
 from threading import Lock
 from particle_filter import utils as Utils
 
+import math
+
 # TF
 # import tf.transformations
 # import tf
@@ -230,6 +232,12 @@ class ParticleFiler(Node):
         self.reset_stable_odom_count = 0
 
 
+        # 위치 추정 지연 보상
+        self.LATENCY_COMPENSATION_ENABLED = True
+        self.LATENCY_COMPENSATION_MAX_DT = 0.07
+        self.last_output_stamp_ns = None
+
+
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
 
@@ -383,16 +391,39 @@ class ParticleFiler(Node):
         '''
         if not self.DO_VIZ:
             return
+        
 
-        if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
-            # Publish the inferred pose for visualization
-            ps = PoseStamped()
-            ps.header.stamp = self.get_clock().now().to_msg()
-            ps.header.frame_id = 'map'
-            ps.pose.position.x = self.inferred_pose[0]
-            ps.pose.position.y = self.inferred_pose[1]
-            ps.pose.orientation = Utils.angle_to_quaternion(self.inferred_pose[2])
-            self.pose_pub.publish(ps)
+        if (self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray)):
+            # 동적 지연 보상 및 위치 예측
+            prediction = self.compensate_latency(self.inferred_pose)
+
+            # 지연 보상 성공 시 예측 위치 사용
+            if prediction is not None:
+                output_pose, output_stamp = prediction
+
+            # 지연 보상 불가능 시 기존 추정 위치 사용
+            else:
+                output_pose = self.inferred_pose
+                output_stamp = self.last_stamp
+
+            # Timestamp를 나노초 단위로 변환
+            stamp_ns = (output_stamp.sec * 1_000_000_000 + output_stamp.nanosec)
+
+            # 중복 및 역순 Timestamp 발행 방지
+            if (self.last_output_stamp_ns is None or stamp_ns > self.last_output_stamp_ns):
+                ps = PoseStamped()
+                ps.header.stamp = output_stamp
+                ps.header.frame_id = 'map'
+
+                ps.pose.position.x = float(output_pose[0])
+                ps.pose.position.y = float(output_pose[1])
+                ps.pose.orientation = Utils.angle_to_quaternion(output_pose[2])
+
+                self.pose_pub.publish(ps)
+
+                # 마지막 발행 Timestamp 갱신
+                self.last_output_stamp_ns = stamp_ns
+
 
         if self.particle_pub.get_subscription_count() > 0:
             # publish a downsampled version of the particle distribution to avoid a lot of latency
@@ -1440,6 +1471,78 @@ class ParticleFiler(Node):
             self.localization_confidence = 'MEDIUM'
             self.confidence_high_count = 0
 
+
+    def predict_pose_ctrv(self, pose, speed, yaw_rate, dt):
+        # 기존 추정 자세
+        x, y, yaw = map(float, pose)
+
+        # 예측 시간 동안의 방향각 변화
+        delta_yaw = yaw_rate * dt
+        half_yaw = delta_yaw * 0.5
+
+        # 예측 시간 동안의 이동 거리
+        distance = speed * dt
+
+        # 회전으로 인한 실제 변위 보정
+        if abs(half_yaw) > 1e-6:
+            distance *= math.sin(half_yaw) / half_yaw
+
+        # 이동 방향
+        mid_yaw = yaw + half_yaw
+
+        # 위치 예측
+        predicted_x = x + distance * math.cos(mid_yaw)
+        predicted_y = y + distance * math.sin(mid_yaw)
+
+        # 방향각 예측 및 정규화
+        predicted_yaw = ((yaw + delta_yaw + math.pi) % (2.0 * math.pi) - math.pi)
+
+        return predicted_x, predicted_y, predicted_yaw
+
+    def compensate_latency(self, pose):
+        # 지연 보상 활성화 여부
+        if not self.LATENCY_COMPENSATION_ENABLED:
+            return None
+
+        # Odometry 초기화 여부
+        if self.last_stamp is None or self.last_odom_yaw_rate is None:
+            return None
+
+        # 재배치 안정화 중에는 지연 보상 금지
+        if self.reset_scan_after_ns is not None:
+            return None
+
+        if time.monotonic() < self.yaw_jump_check_until:
+            return None
+
+        # 위치 추정 신뢰도 확인
+        if self.localization_confidence == 'LOW':
+            return None
+
+        speed = float(self.current_speed)
+        yaw_rate = float(self.last_odom_yaw_rate)
+
+        # 비정상적인 센서값 및 추정값 검사
+        if not all(math.isfinite(value) for value in (pose[0], pose[1], pose[2], speed, yaw_rate)):
+            return None
+
+        # Odometry Timestamp를 나노초 단위로 변환
+        odom_ns = (self.last_stamp.sec * 1_000_000_000 + self.last_stamp.nanosec)
+
+        # 현재 시각 조회
+        now = self.get_clock().now()
+
+        # 동적 지연 시간 계산
+        dt = (now.nanoseconds - odom_ns) * 1e-9
+
+        # 비정상적이거나 과도한 지연 제외
+        if not (0.0 <= dt <= self.LATENCY_COMPENSATION_MAX_DT):
+            return None
+
+        # CTRV 기반 위치 예측
+        predicted_pose = self.predict_pose_ctrv(pose, speed, yaw_rate, dt)
+
+        return predicted_pose, now.to_msg()
 
 
     def update(self):

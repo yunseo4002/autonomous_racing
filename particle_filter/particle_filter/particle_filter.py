@@ -157,6 +157,7 @@ class ParticleFiler(Node):
 
         self.last_sensor_success = False
 
+
         # LiDAR 비정상 측정값 처리용
         self.valid_lidar_angles = None
         self.scan_geometry = None
@@ -207,6 +208,26 @@ class ParticleFiler(Node):
         self.APC_MIN_PARTICLES = max(1, int(np.ceil(self.MAX_PARTICLES * 0.70)))
         self.APC_MEDIUM_PARTICLES = max(1, int(np.ceil(self.MAX_PARTICLES * 0.85)))
         self.APC_REQUIRED_SCANS = 20
+
+
+        # 재배치 직후 Odometry 방향각 불연속 검출
+        self.YAW_JUMP_CHECK_DURATION = 0.5
+        self.YAW_JUMP_MAX_RATE = np.deg2rad(600.0)
+        self.YAW_JUMP_TOLERANCE = np.deg2rad(10.0)
+
+        self.yaw_jump_check_until = 0.0
+        self.last_odom_yaw_rate = None
+
+        # 재배치 후 신규 LiDAR 관측 대기
+        self.RESET_SCAN_WAIT = 0.04
+        self.RESET_NO_JUMP_WAIT = 0.07
+        self.RESET_REQUIRED_ODOM = 2
+
+        self.reset_wait_until = 0.0
+        self.reset_scan_after_ns = None
+
+        self.reset_yaw_jump_seen = False
+        self.reset_stable_odom_count = 0
 
 
         # cache this to avoid memory allocation in motion model
@@ -485,19 +506,115 @@ class ParticleFiler(Node):
         pose = np.array([position[0], position[1], orientation])
         self.current_speed = msg.twist.twist.linear.x
 
+        # 현재 Odometry의 각속도
+        yaw_rate = msg.twist.twist.angular.z
+        # 재배치 직후인지 확인
+        check_yaw_jump = (time.monotonic() < self.yaw_jump_check_until or self.reset_scan_after_ns is not None)
+
         if isinstance(self.last_pose, np.ndarray):
-            # changes in x,y,theta in local coordinate system of the car
+            # 기존 방향각 변화량
+            delta_yaw = orientation - self.last_pose[2]
+
+            # 재배치 직후에만 방향각 불연속 검사
+            if check_yaw_jump and self.last_stamp is not None:
+
+                # 비정상적인 Odometry 자세 검사
+                if not np.all(np.isfinite(pose)):
+                    self.reset_stable_odom_count = 0
+                    return
+
+                # 방향각 정규화
+                delta_yaw = ((delta_yaw + np.pi) % (2 * np.pi) - np.pi)
+
+                # Odometry 메시지 간 시간 간격
+                dt = (msg.header.stamp.sec - self.last_stamp.sec + (msg.header.stamp.nanosec - self.last_stamp.nanosec) * 1e-9)
+
+                # 중복 또는 역순 Timestamp 제외
+                if not np.isfinite(dt) or dt <= 0.0:
+                    self.reset_stable_odom_count = 0
+                    return
+
+                # 방향각 변화량의 허용 범위
+                max_delta_yaw = max(self.YAW_JUMP_TOLERANCE, self.YAW_JUMP_MAX_RATE * dt)
+
+                # 검사 1: 지나치게 큰 방향각 변화
+                yaw_jump = abs(delta_yaw) > max_delta_yaw
+
+                # 검사 2: 각속도 기반 예상 회전량과 비교
+                yaw_error = np.nan
+                predicted_yaw = np.nan
+
+                if (self.last_odom_yaw_rate is not None and np.isfinite(self.last_odom_yaw_rate) and np.isfinite(yaw_rate)):
+                    predicted_yaw = (0.5 * (self.last_odom_yaw_rate + yaw_rate) * dt)
+
+                    yaw_error = abs((delta_yaw - predicted_yaw + np.pi) % (2 * np.pi) - np.pi)
+
+                    if yaw_error > self.YAW_JUMP_TOLERANCE:
+                        yaw_jump = True
+
+                # 방향각 불연속 검출
+                if yaw_jump:
+
+                    self.get_logger().warning(
+                        f'ODOM YAW JUMP | '
+                        f'Dt: {dt * 1000:.2f} ms | '
+                        f'Delta: {np.rad2deg(delta_yaw):.2f} deg | '
+                        f'Predicted: {np.rad2deg(predicted_yaw):.2f} deg | '
+                        f'Error: {np.rad2deg(yaw_error):.2f} deg'
+                    )
+
+                    # 비정상 이동량 폐기
+                    self.odometry_data = np.zeros(3)
+
+                    # 새로운 Odometry 기준점 설정
+                    self.last_pose = pose
+                    self.last_stamp = msg.header.stamp
+                    self.last_odom_yaw_rate = yaw_rate
+
+                    # 안정화 대기 중 불연속이 검출된 경우
+                    if self.reset_scan_after_ns is not None:
+
+                        self.reset_yaw_jump_seen = True
+                        self.reset_stable_odom_count = 0
+
+                        # 마지막 불연속 검출 이후의 Scan만 허용
+                        self.reset_scan_after_ns = max(self.reset_scan_after_ns, self.get_clock().now().nanoseconds)
+
+                    # 기존 위치 추정 신뢰도 초기화
+                    self.last_valid_particle_ratio = None
+                    self.reset_localization_confidence()
+
+                    # 해당 회차 MCL 실행 방지
+                    return
+
+            # 기존 차량 지역 좌표계로 변환
             rot = Utils.rotation_matrix(-self.last_pose[2])
+
             delta = np.array([position - self.last_pose[0:2]]).transpose()
-            local_delta = (rot*delta).transpose()
-            
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+
+            local_delta = (rot * delta).transpose()
+
+            self.odometry_data = np.array([local_delta[0, 0], local_delta[0, 1],delta_yaw])
+
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
+            self.last_odom_yaw_rate = yaw_rate
             self.odom_initialized = True
+
+            # 안정화 대기 중 정상 Odometry 수신
+            if self.reset_scan_after_ns is not None:
+                if np.isfinite(yaw_rate):
+                    self.reset_stable_odom_count += 1
+                else:
+                    self.reset_stable_odom_count = 0
+
         else:
             self.get_logger().info('...Received first Odometry message')
+
             self.last_pose = pose
+            self.last_stamp = msg.header.stamp
+            self.last_odom_yaw_rate = yaw_rate
+
 
         # this topic is slower than lidar, so update every time we receive a message
         self.update()
@@ -546,6 +663,18 @@ class ParticleFiler(Node):
 
         self.last_valid_particle_ratio = None
         self.reset_localization_confidence()
+
+
+        # 재배치 직후 방향각 불연속 검출 활성화
+        self.yaw_jump_check_until = (time.monotonic() + self.YAW_JUMP_CHECK_DURATION)
+
+        # 재배치 이전 LiDAR 관측 사용 방지
+        self.reset_wait_until = (time.monotonic() + self.RESET_SCAN_WAIT)
+        self.reset_scan_after_ns = (self.get_clock().now().nanoseconds + int(self.RESET_SCAN_WAIT * 1e9))
+
+        self.reset_yaw_jump_seen = False
+        self.reset_stable_odom_count = 0
+
 
         self.state_lock.release()
 
@@ -1320,6 +1449,65 @@ class ParticleFiler(Node):
         Ensures the state is correctly initialized, and acquires the state lock before proceeding.
         '''
         if self.lidar_initialized and self.odom_initialized and self.map_initialized:
+
+            # 재배치 이후 새로운 LiDAR 관측 대기
+            if self.reset_scan_after_ns is not None:
+                self.odometry_data = np.zeros(3)
+                now = time.monotonic()
+
+                if now < self.reset_wait_until:
+                    return
+
+                required_scan_ns = self.reset_scan_after_ns
+
+                # 불연속이 검출되지 않은 경우
+                if not self.reset_yaw_jump_seen:
+
+                    extra_wait = (self.RESET_NO_JUMP_WAIT - self.RESET_SCAN_WAIT)
+
+                    if now < self.reset_wait_until + extra_wait:
+                        return
+
+                    required_scan_ns += int(extra_wait * 1e9)
+
+                # 연속 정상 Odometry 확인
+                if self.reset_stable_odom_count < self.RESET_REQUIRED_ODOM:
+                    return
+
+                # LiDAR Timestamp 확인
+                if self.confidence_scan_stamp is None:
+                    return
+
+                scan_sec, scan_nanosec = self.confidence_scan_stamp
+                scan_ns = scan_sec * 1000000000 + scan_nanosec
+
+                if scan_ns <= required_scan_ns:
+                    return
+
+                # 유효 Beam 개수 확인
+                if len(self.downsampled_ranges) < self.MIN_VALID_BEAMS:
+                    return
+
+                # LiDAR 관측 수신 경과 시간 확인
+                if self.confidence_scan_received_at is None:
+                    return
+
+                if now - self.confidence_scan_received_at > self.CONF_MAX_SCAN_AGE:
+                    return
+
+                # 모든 안정화 조건 충족
+                elapsed = (now - self.reset_wait_until + self.RESET_SCAN_WAIT)
+
+                self.get_logger().info(
+                    f'RESET SCAN READY | '
+                    f'Wait: {elapsed * 1000:.2f} ms | '
+                    f'Jump: {self.reset_yaw_jump_seen} | '
+                    f'Stable Odom: {self.reset_stable_odom_count}'
+                )
+
+                self.reset_scan_after_ns = None
+
+
             if self.state_lock.locked():
                 self.get_logger().info('Concurrency error avoided')
             else:
@@ -1333,6 +1521,11 @@ class ParticleFiler(Node):
 
                 action = np.copy(self.odometry_data)
                 self.odometry_data = np.zeros(3)
+
+                # 재배치 디버깅용
+                #debug_yaw = (time.monotonic() < self.yaw_jump_check_until)
+                #if debug_yaw:
+                #    yaw_before = self.expected_pose()[2]
 
                 # Beam Rejection 결과 초기화
                 self.last_rejected_beams = 0
@@ -1351,6 +1544,18 @@ class ParticleFiler(Node):
 
                 # compute the expected value of the robot pose
                 self.inferred_pose = self.expected_pose()
+
+                # 재배치 디버깅용
+                #if debug_yaw:
+                #    yaw_change = ((self.inferred_pose[2] - yaw_before + np.pi) % (2 * np.pi) - np.pi)
+                #    self.get_logger().info(
+                #        f'YAW TRACE | '
+                #        f'Before: {np.rad2deg(yaw_before):.2f} deg | '
+                #        f'Action: {np.rad2deg(action[2]):.2f} deg | '
+                #        f'After: {np.rad2deg(self.inferred_pose[2]):.2f} deg | '
+                #        f'Change: {np.rad2deg(yaw_change):.2f} deg | '
+                #        f'Scan stamp: {self.confidence_scan_stamp}'
+                #    )
 
                 # 위치 추정 신뢰도 확인
                 self.update_localization_confidence(self.inferred_pose, observation, angles)

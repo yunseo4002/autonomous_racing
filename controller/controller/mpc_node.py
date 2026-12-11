@@ -15,7 +15,7 @@ class MPCNode(Node):
         self.N = 15
         self.DT = 0.1
         self.L = 0.33
-        self.max_steer = 0.4
+        self.max_steer = 0.41
         self.max_accel = 3.0
         self.max_speed = 8.0
         self.max_dsteer = 3.2
@@ -25,6 +25,8 @@ class MPCNode(Node):
         self.last_delta = 0.0
         self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
         self.Qf = self.Q
+        self.Q_avoid = np.diag([4.0, 4.0, 0.5, 2.0])
+        self.avoiding = False
         self.R = np.diag([0.01, 0.01])
         self.Rd = np.diag([0.01, 8.0])
 
@@ -68,6 +70,7 @@ class MPCNode(Node):
         psis = np.array([w.psi_rad for w in self.wpnts])
         ds = np.array([abs(w.d_m) for w in self.wpnts])
 
+        self.avoiding = ds.max() > self.avoid_d
         if ds.max() > self.avoid_d:
             scale = self.v_scale * self.avoid_scale
         else:
@@ -126,21 +129,26 @@ class MPCNode(Node):
         self.C_p = [cp.Parameter(4) for _ in range(self.N)]
         
         cost = 0
+        cost_avoid = 0
         constraints = []
 
         for k in range(self.N):
             cost += cp.quad_form(self.u[:, k], self.R)
+            cost_avoid += cp.quad_form(self.u[:, k], self.R)
 
             if k != 0:
                 cost += cp.quad_form(self.ref_p[:, k] - self.z[:, k], self.Q)
+                cost_avoid += cp.quad_form(self.ref_p[:, k] - self.z[:, k], self.Q_avoid)
             
             constraints += [self.z[:, k + 1] == self.A_p[k] @ self.z[:, k] + self.B_p[k] @ self.u[:, k] + self.C_p[k]]
 
             if k < self.N - 1:
                 cost += cp.quad_form(self.u[:, k + 1] - self.u[:, k], self.Rd)
+                cost_avoid += cp.quad_form(self.u[:, k + 1] - self.u[:, k], self.Rd)
                 constraints += [cp.abs(self.u[1, k + 1] - self.u[1, k]) <= self.max_dsteer * self.DT] 
 
         cost += cp.quad_form(self.ref_p[:, self.N] - self.z[:, self.N], self.Qf)
+        cost_avoid += cp.quad_form(self.ref_p[:, self.N] - self.z[:, self.N], self.Q_avoid)
         
         constraints += [cp.abs(self.u[1, 0] - self.delta_prev_p) <= self.max_dsteer * self.DT]
         constraints += [self.z[:, 0] == self.x0_p]
@@ -149,6 +157,7 @@ class MPCNode(Node):
         constraints += [cp.abs(self.z[2, :]) <= self.max_speed]
 
         self.prob = cp.Problem(cp.Minimize(cost), constraints)
+        self.prob_avoid = cp.Problem(cp.Minimize(cost_avoid), constraints)
 
     # solve_mpc 함수는 티무르 담당
     def solve_mpc(self, ref):
@@ -163,14 +172,19 @@ class MPCNode(Node):
             self.B_p[k].value = B
             self.C_p[k].value = C
         
-        self.prob.solve(solver=cp.OSQP, warm_start=True)
+        if self.avoiding:
+            prob = self.prob_avoid
+        else:
+            prob = self.prob
+
+        prob.solve(solver=cp.OSQP, warm_start=True)
         self.get_logger().info(f"solve {(time.time() - t0) * 1000:.0f} ms")
 
-        if self.prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
+        if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
             self.last_delta = self.u.value[1, 0]
             return self.u.value[0, 0], self.u.value[1, 0]
         else:
-            self.get_logger().warn(f"MPC failed: {self.prob.status}")
+            self.get_logger().warn(f"MPC failed: {prob.status}")
             return 0.0, self.last_delta
 
     # control_loop 함수는 티무르 담당

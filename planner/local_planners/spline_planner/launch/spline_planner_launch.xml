@@ -1,6 +1,16 @@
 <launch>
+    <!-- planner: team (team_stack ADAM III + QP, 기본) / adam (adam_planner_node + adam_core) / spline (spline_planner.py, PR #1에서 adam_core 사용으로 교체됨) -->
+    <arg name="planner" default="team" />
 
-    <node pkg="spline_planner" exec="spline_planner" name="spline_planner" output="screen">
+    <node if="$(eval '\'$(var planner)\' == \'team\'')"
+          pkg="spline_planner" exec="team_planner" name="spliner_node" output="screen">
+        <param from="$(find-pkg-share spline_planner)/config/team_planner_params.yaml" />
     </node>
 
+    <node if="$(eval '\'$(var planner)\' == \'adam\'')"
+          pkg="spline_planner" exec="adam_planner" name="spliner_node" output="screen" />
+
+    <node if="$(eval '\'$(var planner)\' == \'spline\'')"
+          pkg="spline_planner" exec="spline_planner" name="spline_planner" output="screen">
+    </node>
 </launch>

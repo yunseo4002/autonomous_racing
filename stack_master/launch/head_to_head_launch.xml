@@ -1,15 +1,22 @@
 <launch>
     <arg name="racecar_version" default="NUC2" />
     <arg name="LU_table" default="SIM_linear" />
-    <arg name="ctrl_algo" default="MAP"/> <!-- MAP / PP -->
+    <arg name="ctrl_algo" default="MAP"/> <!-- MAP / PP / MPC -->
     <arg name="overtake_mode" default="spliner" /> <!--  spliner / graph_based -->
 
     <!-- launch controller manager -->
-    <include file="$(find-pkg-share controller_cpp)/launch/controller_launch.xml">
-        <arg name="mode" value="$(var ctrl_algo)"/>
-        <arg name="racecar_version" value="$(var racecar_version)"/>
-        <arg name="LU_table" value="$(var LU_table)"/>
-    </include>
+    <group unless="$(eval '\'$(var ctrl_algo)\' == \'MPC\'')">
+	<include file="$(find-pkg-share controller_cpp)/launch/controller_launch.xml">
+    		<arg name="mode" value="$(var ctrl_algo)"/>
+        	<arg name="racecar_version" value="$(var racecar_version)"/>
+        	<arg name="LU_table" value="$(var LU_table)"/>
+	</include>
+    </group>
+
+    <group if="$(eval '\'$(var ctrl_algo)\' == \'MPC\'')">
+        <node pkg="controller" exec="mpc_node" name="mpc_node" output="screen"/>
+    </group>
+
 
     <!-- launch state machine -->
     <include file="$(find-pkg-share state_machine)/launch/state_machine_launch.xml">

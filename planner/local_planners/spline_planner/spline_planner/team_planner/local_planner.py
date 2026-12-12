@@ -111,6 +111,7 @@ class LocalPlanner:
         self.last_d = None
         self.last_s0 = 0.0
         self.sq_prev = None        # (s0, d) of the last squeeze path: warm start
+        self.end_s = None          # track s where the last plan ended
 
     # ------------------------------------------------------------------ helpers
     def _start_state(self, s_car, d_car, epsi):
@@ -125,8 +126,12 @@ class LocalPlanner:
                 idx = np.arange(len(self.last_d))
                 dp0 = np.interp(k, idx, self.last_d)
                 dp1 = np.interp(k + 1, idx, self.last_d)
-                if abs(dp0 - d_car) < p['reanchor_dist']:
-                    d0, d1 = dp0, dp1
+                # beyond reanchor_dist the start moves with the car but stays that far from
+                # it on the old plan's side: no jump of the whole path when the tracking
+                # error (MPC ~0.2-0.25 m in hairpins) crosses the threshold back and forth
+                off = float(np.clip(d_car - dp0, -p['reanchor_dist'], p['reanchor_dist']))
+                d0 = d_car - off
+                d1 = dp1 + (d0 - dp0)
         return d0, d1
 
     # ------------------------------------------------------------------ squeeze
@@ -267,6 +272,14 @@ class LocalPlanner:
             if -1.0 < rel_lo < L:
                 L = max(L, min(rel_lo + (ob.s_hi - ob.s_lo) + 0.5 * p['car_length']
                                + p['obs_s_pad'] + p['return_len'], p['horizon_max'] + 4.0))
+        # the end of the plan never moves back along the track: an obstacle at the edge
+        # of the horizon (or a flickering box) switched the length back and forth, and
+        # each switch changed the whole QP path (the jumping green path in RViz)
+        if self.end_s is not None:
+            rem = tr.ds_signed(self.end_s, s_car)
+            if 0.0 < rem <= p['horizon_max'] + 4.0:
+                L = max(L, rem)
+        self.end_s = tr.wrap_s(s_car + L)
         n = int(L / p['ds']) + 1
         s = s_car + np.arange(n) * p['ds']
         hw = 0.5 * p['car_width']

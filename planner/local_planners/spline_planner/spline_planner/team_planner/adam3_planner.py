@@ -351,8 +351,12 @@ class Adam3Planner:
         # start state: continue the previous plan while the car follows it
         d0, head0 = d_car, float(np.clip(epsi, -0.6, 0.6))
         prev = self._prev_d(s_car)
-        if prev is not None and abs(prev[0] - d_car) < p['reanchor_dist']:
-            d0, head0 = prev[0], float(np.arctan(prev[1]))
+        if prev is not None:
+            # continuous in the car's deviation (see LocalPlanner._start_state)
+            off = float(np.clip(d_car - prev[0], -p['reanchor_dist'], p['reanchor_dist']))
+            d0 = d_car - off
+            if abs(d_car - prev[0]) < p['reanchor_dist']:
+                head0 = float(np.arctan(prev[1]))
 
         boxes = []
         for ob in obstacles:

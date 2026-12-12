@@ -23,7 +23,8 @@ class MPCNode(Node):
         self.avoid_d = 0.1
         self.v_scale = 1.0
         self.last_delta = 0.0
-        self.Q = np.diag([1.0, 1.0, 0.5, 2.0])
+        self.last_a = 0.0
+        self.Q = np.diag([2.0, 2.0, 0.5, 2.0])
         self.Qf = self.Q
         self.Q_avoid = np.diag([4.0, 4.0, 0.5, 2.0])
         self.avoiding = False
@@ -86,7 +87,8 @@ class MPCNode(Node):
             ref[2, k] = vs[idx] * scale
             ref[3, k] = psis[idx]
 
-            pos += vs[idx] * scale * self.DT / 0.1
+            v_k = min(vs[idx] * scale, max(self.v, 1.0) + self.max_accel * k * self.DT)
+            pos += v_k * self.DT / 0.1
 
             idx = min(int(round(pos)), len(xs) -1)
 
@@ -163,7 +165,13 @@ class MPCNode(Node):
     def solve_mpc(self, ref):
         t0 = time.time()
         self.delta_prev_p.value = self.last_delta
-        self.x0_p.value = np.array([self.x, self.y, self.v, self.yaw])
+
+        x_p = self.x + self.v * math.cos(self.yaw) * self.DT
+        y_p = self.y + self.v * math.sin(self.yaw) * self.DT
+        v_p = self.v + self.last_a * self.DT
+        yaw_p = self.yaw + self.v / self.L * math.tan(self.last_delta) * self.DT
+
+        self.x0_p.value = np.array([x_p, y_p, v_p, yaw_p])
         self.ref_p.value = ref
 
         for k in range(self.N):
@@ -182,6 +190,7 @@ class MPCNode(Node):
 
         if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
             self.last_delta = self.u.value[1, 0]
+            self.last_a = self.u.value[0, 0]
             return self.u.value[0, 0], self.u.value[1, 0]
         else:
             self.get_logger().warn(f"MPC failed: {prob.status}")

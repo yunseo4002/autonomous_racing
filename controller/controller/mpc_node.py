@@ -20,7 +20,7 @@ class MPCNode(Node):
         self.max_decel = 6.0
         self.max_speed = 8.0
         self.max_dsteer = 3.2
-        self.avoid_scale = 0.6
+        self.avoid_scale = 0.8
         self.avoid_d = 0.1
         self.v_scale = 1.0
         self.last_delta = 0.0
@@ -200,7 +200,7 @@ class MPCNode(Node):
 
     # control_loop 함수는 티무르 담당
     def control_loop(self):
-        if self.x is None or self.v is None or self.wpnts is None:
+        if self.x is None or self.v is None or not self.wpnts:
             return
         else:
             ref = self.get_reference()

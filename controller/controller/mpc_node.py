@@ -17,6 +17,7 @@ class MPCNode(Node):
         self.L = 0.33
         self.max_steer = 0.41
         self.max_accel = 3.0
+        self.max_decel = 6.0
         self.max_speed = 8.0
         self.max_dsteer = 3.2
         self.avoid_scale = 0.6
@@ -24,7 +25,7 @@ class MPCNode(Node):
         self.v_scale = 1.0
         self.last_delta = 0.0
         self.last_a = 0.0
-        self.Q = np.diag([2.0, 2.0, 0.5, 2.0])
+        self.Q = np.diag([2.0, 2.0, 1.0, 2.0])
         self.Qf = self.Q
         self.Q_avoid = np.diag([4.0, 4.0, 0.5, 2.0])
         self.avoiding = False
@@ -154,7 +155,8 @@ class MPCNode(Node):
         
         constraints += [cp.abs(self.u[1, 0] - self.delta_prev_p) <= self.max_dsteer * self.DT]
         constraints += [self.z[:, 0] == self.x0_p]
-        constraints += [cp.abs(self.u[0, :]) <= self.max_accel]
+        constraints += [self.u[0, :] <= self.max_accel]
+        constraints += [self.u[0, :] >= -self.max_decel]
         constraints += [cp.abs(self.u[1, :]) <= self.max_steer]
         constraints += [cp.abs(self.z[2, :]) <= self.max_speed]
 

@@ -8,7 +8,7 @@ spliner_node:
     plan.horizon_max: 16.0
     plan.car_width: 0.26
     plan.car_length: 0.58
-    plan.wall_margin: 0.22   # 벽 여유
+    plan.wall_margin: 0.26   # 벽 여유
     plan.obs_margin: 0.32   # 장애물 옆 여유 (+ 차폭/2)
     plan.obs_s_pad: 0.5
     plan.w_ref: 1.0

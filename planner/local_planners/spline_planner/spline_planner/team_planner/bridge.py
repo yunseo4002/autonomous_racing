@@ -33,6 +33,8 @@ PLAN_DEFAULTS = dict(
     narrow_width=1.0, gap_weight=10.0, gap_inflate=0.1,
     a_dev_max=5.0, a_dev_plan=7.0, a_brake=7.0, v_min=1.5, reanchor_dist=0.30, w_0=500.0,
     wall_relax=0.4, cut_gain=0.15,
+    sq_speed=1.0, sq_car_width=0.31,
+    beta=1.6, r_min=4.0,
 )
 
 
@@ -45,6 +47,7 @@ class _Obs:
         self.s_lo = 0.0
         self.s_hi = length
         self.d_lo, self.d_hi = d_lo, d_hi
+        self.poly = None       # (s array, d array) of the outline, if fitted from the lidar
 
 
 class TeamPlannerBridge:
@@ -55,8 +58,10 @@ class TeamPlannerBridge:
         if np.hypot(g(w[-1], 'x_m') - g(w[0], 'x_m'), g(w[-1], 'y_m') - g(w[0], 'y_m')) < 1e-3:
             self.gb_len = float(g(w[-1], 's_m'))
             w = w[:-1]
+            self.has_dup = True
         else:
             self.gb_len = None
+            self.has_dup = False
         arr = lambda k: np.array([g(q, k) for q in w], float)
         self.gb_s = arr('s_m')
         self.n_gb = len(w)
@@ -150,13 +155,117 @@ class TeamPlannerBridge:
         return out
 
     # ------------------------------------------------------------------ plan
-    def plan(self, x, y, yaw, v, obstacles):
-        """Returns (path dict on the Track grid, list of output waypoints as dicts)."""
+    # ------------------------------------------------------- obstacle outlines
+    # The perception gives an obstacle only as an s/d box. A cube turned by 45 deg is a
+    # diamond, and two of them can leave a diagonal gap that a box hides. The outline is
+    # fitted here from the lidar points around each obstacle: a square of the known
+    # obstacle size, at the angle that best explains the visible faces.
+    OBS_SIZE = 0.30        # [m] side of the race manager's cubes (obstacle_size)
+    FIT_RADIUS = 0.30      # [m] lidar points this close to the obstacle centre are used
+    FIT_MIN_POINTS = 6
+
+    def _fit_square(self, pts, sensor_xy):
+        S = self.OBS_SIZE
+        best = None
+        for th in np.radians(np.arange(0.0, 90.0, 3.0)):
+            e1 = np.array([np.cos(th), np.sin(th)])
+            e2 = np.array([-np.sin(th), np.cos(th)])
+            u, v = pts @ e1, pts @ e2
+            if u.max() - u.min() > S + 0.06 or v.max() - v.min() > S + 0.06:
+                continue
+            su, sv = sensor_xy @ e1, sensor_xy @ e2
+            # the visible face is the one towards the sensor, the square extends away
+            u0 = u.min() if su < 0.5 * (u.min() + u.max()) else u.max() - S
+            v0 = v.min() if sv < 0.5 * (v.min() + v.max()) else v.max() - S
+            du = np.minimum(np.abs(u - u0), np.abs(u - u0 - S))
+            dv = np.minimum(np.abs(v - v0), np.abs(v - v0 - S))
+            cost = float(np.mean(np.minimum(du, dv)))
+            if best is None or cost < best[0]:
+                best = (cost, th, u0, v0, e1, e2)
+        if best is None or best[0] > 0.03:
+            return None
+        _, th, u0, v0, e1, e2 = best
+        corners = [u0 * e1 + v0 * e2, (u0 + S) * e1 + v0 * e2,
+                   (u0 + S) * e1 + (v0 + S) * e2, u0 * e1 + (v0 + S) * e2]
+        return np.array(corners)
+
+    def _update_outlines(self, scan_xy, sensor_xy):
+        if scan_xy is None or len(scan_xy) == 0 or not hasattr(self, '_tracks'):
+            return
+        tr = self.track
+        # drop wall points: anything at the track bounds
+        ss, dd = tr.to_frenet(scan_xy[:, 0], scan_xy[:, 1])
+        inside = (dd < tr.interp(tr.d_left, ss) - 0.06) & (dd > -tr.interp(tr.d_right, ss) + 0.06)
+        pts_all = scan_xy[inside]
+        if len(pts_all) == 0:
+            return
+        for t in self._tracks:
+            if t['miss'] > 0:
+                continue
+            cx, cy = tr.to_cart(np.array([t['s']]), np.array([t['d']]))
+            cen = np.array([cx[0], cy[0]])
+            if 'corners' in t:
+                cen = t['corners'].mean(0)
+            c, sel = None, np.zeros(len(pts_all), bool)
+            for _ in range(2):
+                sel = np.hypot(*(pts_all - cen).T) < self.FIT_RADIUS
+                if sel.sum() < self.FIT_MIN_POINTS:
+                    break
+                c = self._fit_square(pts_all[sel], sensor_xy)
+                if c is None:
+                    break
+                cen = c.mean(0)
+            if c is not None and sel.sum() >= self.FIT_MIN_POINTS:
+                if 'corners' not in t:
+                    t['corners'], t['fit_n'] = c, 1
+                else:
+                    # the cube does not move: average the fits (pose noise moves each
+                    # single fit by a few cm); corners matched by the best cyclic order
+                    old = t['corners']
+                    shift = min(range(4), key=lambda k: np.sum((np.roll(c, k, axis=0) - old) ** 2))
+                    cn = np.roll(c, shift, axis=0)
+                    if np.max(np.hypot(*(cn - old).T)) > 0.15:      # a different fit: restart
+                        t['corners'], t['fit_n'] = c, 1
+                    else:
+                        t['fit_n'] = min(t['fit_n'] + 1, 20)
+                        a = 1.0 / t['fit_n']
+                        t['corners'] = (1 - a) * old + a * cn
+
+    def _outline_sd(self, corners):
+        tr = self.track
+        pts = []
+        for a, b in zip(corners, np.roll(corners, -1, axis=0)):
+            k = max(int(np.hypot(*(b - a)) / 0.02), 1)
+            w = np.linspace(0.0, 1.0, k, endpoint=False)[:, None]
+            pts.append(a + w * (b - a))
+        pts = np.vstack(pts)
+        ps, pd = tr.to_frenet(pts[:, 0], pts[:, 1])
+        return ps, pd
+
+    def plan(self, x, y, yaw, v, obstacles, scan_xy=None, sensor_xy=None):
+        """Returns (path dict on the Track grid, list of output waypoints as dicts).
+        scan_xy: lidar points in the map frame (optional, for obstacle outlines)."""
         tr = self.track
         s, d = tr.to_frenet(x, y)
         s, d = float(s[0]), float(d[0])
         epsi = float(wrap_angle(yaw - float(tr.interp_angle(s))))
         obs = self.convert_obstacles(obstacles)
+        if scan_xy is not None:
+            self._update_outlines(np.asarray(scan_xy, float),
+                                  np.asarray(sensor_xy if sensor_xy is not None else (x, y), float))
+            byid = {t['id']: t for t in self._tracks}
+            for o in obs:
+                t = byid.get(o.id)
+                if t is not None and 'corners' in t:
+                    ps, pd = self._outline_sd(t['corners'])
+                    o.poly = (ps, pd)
+                    # the outline's bounding box replaces the perception box
+                    L = tr.length
+                    rel = (ps - ps[0] + 0.5 * L) % L - 0.5 * L
+                    o.s_start = float(np.mod(ps[0] + rel.min(), L))
+                    o.s_hi = float(rel.max() - rel.min())
+                    o.s_lo = 0.0
+                    o.d_lo, o.d_hi = float(pd.min()), float(pd.max())
         path = self.planner.plan(s, d, epsi, max(v, 0.0), obs)
         return path, self._to_global_grid(s, path)
 
@@ -166,6 +275,16 @@ class TeamPlannerBridge:
         rel_path = np.mod(np.asarray(path['s']) - s_car, tr.length)
         rel_path[0] = 0.0
         rel_path = np.maximum.accumulate(rel_path)
+        # end of the plan off the race line: blend back to it, so the local planner never
+        # has to join our path to the race line with a jump
+        d_end = float(path['d'][-1])
+        if abs(d_end) > 0.02:
+            ext = np.arange(1, int(2.0 / 0.1) + 1) * 0.1
+            w = 0.5 * (1 + np.cos(np.pi * ext / ext[-1]))
+            path = dict(path)
+            rel_path = np.concatenate([rel_path, rel_path[-1] + ext])
+            path['d'] = np.concatenate([path['d'], d_end * w])
+            path['v'] = np.concatenate([path['v'], np.full(len(ext), path['v'][-1])])
         rel_end = rel_path[-1]
         # first global index at / just ahead of the car
         ts = np.mod(self.s_map + self.s_map_off, tr.length)
@@ -201,6 +320,17 @@ class TeamPlannerBridge:
                      d_left=float(self.gb_d_left[j] - w['d_m']),
                      d_right=float(self.gb_d_right[j] + w['d_m']))
             w.pop('s_tr')
+        # crossing the start line: /global_waypoints repeats its first point at the end
+        # (s = track length) and the local planner places our points one after the other
+        # on that list, so the repeated point is put in too, else everything after the
+        # line would sit one index (0.1 m) off
+        if self.has_dup:
+            for i in range(1, len(out)):
+                if out[i]['gb_idx'] == 0:
+                    dup = dict(out[i])
+                    dup['s_m'] = self.gb_len
+                    out.insert(i, dup)
+                    break
         return out
 
     def obstacles_ahead(self, obstacles, s_gb_car, horizon):

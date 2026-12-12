@@ -27,6 +27,7 @@ from builtin_interfaces.msg import Time as TimeMsg
 from f110_msgs.msg import ObstacleArray, OTWpntArray, Wpnt, WpntArray
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
 from std_msgs.msg import Float32
@@ -41,6 +42,11 @@ class TeamPlannerNode(Node):
         self.declare_parameter('rate_hz', 20.0)
         self.declare_parameter('trajectory', 'qp')        # qp / bezier
         self.declare_parameter('measure', False)
+        # lidar for the obstacle outlines (a turned cube is a diamond; see bridge.py)
+        self.declare_parameter('use_scan', True)
+        self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('scan_offset', 0.27)    # lidar ahead of base_link [m]
+        self.declare_parameter('scan_max_range', 6.0)
         self.prm = {}
         for k, v in PLAN_DEFAULTS.items():
             if isinstance(v, (int, float)):
@@ -53,12 +59,17 @@ class TeamPlannerNode(Node):
         self.pose = None          # (x, y, yaw)
         self.cur_s = None
         self.cur_vs = 0.0
+        self.scan = None
         q = QoSProfile(depth=10)
         self.create_subscription(ObstacleArray, '/perception/obstacles', self._obs_cb, q)
         self.create_subscription(Odometry, '/car_state/frenet/odom', self._frenet_cb, q)
         self.create_subscription(PoseStamped, '/car_state/pose', self._pose_cb, q)
         self.create_subscription(WpntArray, '/global_waypoints', self._gb_cb, q)
         self.create_subscription(WpntArray, '/global_waypoints_scaled', self._gb_scaled_cb, q)
+        if bool(self.get_parameter('use_scan').value):
+            from rclpy.qos import qos_profile_sensor_data
+            self.create_subscription(LaserScan, str(self.get_parameter('scan_topic').value),
+                                     self._scan_cb, qos_profile_sensor_data)
         self.ot_pub = self.create_publisher(OTWpntArray, '/planner/avoidance/otwpnts', q)
         self.mrk_pub = self.create_publisher(MarkerArray, '/planner/avoidance/markers', q)
         self.measuring = bool(self.get_parameter('measure').value)
@@ -79,6 +90,30 @@ class TeamPlannerNode(Node):
         q = msg.pose.orientation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.pose = (msg.pose.position.x, msg.pose.position.y, yaw)
+        self.pose_t = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
+
+    def _scan_cb(self, msg):
+        r = np.asarray(msg.ranges, dtype=float)
+        a = msg.angle_min + np.arange(len(r)) * msg.angle_increment
+        ok = np.isfinite(r) & (r > msg.range_min) & (r < float(self.get_parameter('scan_max_range').value))
+        self.scan = (r[ok], a[ok], msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec)
+
+    def _scan_map(self):
+        """Lidar points in the map frame, using the latest pose estimate."""
+        if self.scan is None or self.pose is None:
+            return None, None
+        r, a, t_scan = self.scan
+        x, y, yaw = self.pose
+        # move the pose to the scan time (the pose estimate lags the lidar; at 3 m/s a
+        # 50 ms gap would shift every obstacle outline by 15 cm)
+        dt = float(np.clip(t_scan - getattr(self, 'pose_t', t_scan), -0.15, 0.15))
+        x += self.cur_vs * dt * math.cos(yaw)
+        y += self.cur_vs * dt * math.sin(yaw)
+        off = float(self.get_parameter('scan_offset').value)
+        sx, sy = x + off * math.cos(yaw), y + off * math.sin(yaw)
+        ang = yaw + a
+        pts = np.stack([sx + r * np.cos(ang), sy + r * np.sin(ang)], 1)
+        return pts, (sx, sy)
 
     def _gb_cb(self, msg):
         if self.bridge is not None or len(msg.wpnts) < 10:
@@ -104,7 +139,9 @@ class TeamPlannerNode(Node):
         t0 = time.perf_counter()
         x, y, yaw = self.pose
         try:
-            path, wps = self.bridge.plan(x, y, yaw, max(self.cur_vs, 0.0), self.obstacles)
+            pts, sensor = self._scan_map()
+            path, wps = self.bridge.plan(x, y, yaw, max(self.cur_vs, 0.0), self.obstacles,
+                                         scan_xy=pts, sensor_xy=sensor)
         except Exception as e:  # never kill the node in a race
             self.get_logger().error(f'plan failed: {e}', throttle_duration_sec=1.0)
             return
@@ -167,3 +204,4 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+

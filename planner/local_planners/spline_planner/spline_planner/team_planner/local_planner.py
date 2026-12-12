@@ -85,6 +85,15 @@ class LocalPlanner:
             # body turned along the path, so a diagonal gap can be used
             squeeze=True,
             sq_car_width=0.31,     # [m] body width of the simulated car (collision box)
+            closed_clear=0.05,     # [m] a side narrower than sq_car_width + 2x this is closed
+            open_clear=0.20,       # [m] a side narrower than sq_car_width + 2x this is tight:
+                                   #     taken only when the other side is tight as well
+            open_hyst=0.05,
+            open_diff=0.10,        # [m] ... or both tight, the other one wider by more than this
+            dec_half_min=0.21,     # [m] for the side choice the obstacle is taken at least this
+                                   #     wide each side of its centre (0.30 cube turned 45 deg):
+                                   #     a first, partial lidar view must not open a gap that
+                                   #     closes when the full outline is seen        # [m] hysteresis on that width once a side is chosen
             sq_margins=(0.15, 0.08, 0.04),   # [m] clearance to the obstacle outline, largest first
             sq_wall=0.06,          # [m] clearance to the track bounds
             sq_kappa=1.25,         # [1/m] curvature limit (steering limit of the car ~1.3)
@@ -98,6 +107,7 @@ class LocalPlanner:
         self.p = p
         self.track = track
         self.side = {}             # obstacle id -> +1 pass left, -1 pass right
+        self.side_lock = {}        # obstacle id -> side fixed by the closed/tight-gap rules
         self.last_d = None
         self.last_s0 = 0.0
         self.sq_prev = None        # (s0, d) of the last squeeze path: warm start
@@ -345,8 +355,50 @@ class LocalPlanner:
             gl = float(np.min(ub0[wide])) - (ob.d_hi + p['decide_inflate'] + need_full)
             gr = (ob.d_lo - p['decide_inflate'] - need_full) - float(np.max(lb0[wide]))
             side = self.side.get(ob.id)
+            # a side narrower than the car body + 2 x 5 cm is closed (the race manager's
+            # own definition of a "forced" obstacle): never pass there while the other side
+            # is open, whatever the memory or the outer planner says. The corridor bounds
+            # above are clamped to keep the race line inside, which made a closed gap next
+            # to a wall look open (berlin hairpin)
+            sc = s_car + rel + 0.5 * (ob.s_hi - ob.s_lo)
+            hs = max(0.5 * (ob.s_hi - ob.s_lo), p['dec_half_min'])
+            core = sc + np.linspace(-hs, hs, 5)
+            dc = 0.5 * (ob.d_lo + ob.d_hi)
+            hd = max(0.5 * (ob.d_hi - ob.d_lo), p['dec_half_min'])
+            fl = float(np.min(tr.interp(tr.d_left, core))) - (dc + hd)
+            fr = (dc - hd) + float(np.min(tr.interp(tr.d_right, core)))
+            closed_w = p['sq_car_width'] + 2 * p['closed_clear']
+            free = {1: fl, -1: fr}
+            open_w = p['sq_car_width'] + 2 * p['open_clear']
+            lock = self.side_lock.get(ob.id)
+            if (fl < closed_w) != (fr < closed_w):
+                lock = -1 if fl < closed_w else 1
+            else:
+                # an open but tight side (car + less than 2 x 20 cm) next to a clearly wider
+                # one: take the wider one. The outer planner prefers the side nearer the race line, which
+                # in a hairpin is the tight inner gap; with any tracking error the car hit the
+                # wall or the obstacle there
+                if min(fl, fr) < open_w and abs(fl - fr) > p['open_diff']:
+                    want = 1 if fl > fr else -1
+                    if lock is None:
+                        if side is None or side == want or free[side] < open_w - p['open_hyst']:
+                            lock = want
+                    elif lock != want and free[lock] < open_w - p['open_hyst'] and \
+                            rel > p['commit_dist'] + p['commit_time'] * v_car:
+                        lock = want    # far away only: the chosen side turned out tight
+            # once fixed, the side is kept while the obstacle is seen: a size flicker of the
+            # box around the threshold made the path jump between both sides (berlin hairpin)
+            if lock is not None:
+                self.side_lock[ob.id] = lock
+                combo.append(lock)
+                continue
             if forced_sides and ob.id in forced_sides:
-                combo.append(forced_sides[ob.id])
+                fs = forced_sides[ob.id]
+                # the outer planner re-chooses every cycle and flipped between both sides
+                # of a hairpin obstacle; keep the side already taken while it stays wide
+                if side is not None and fs != side and free[side] >= open_w:
+                    fs = side
+                combo.append(fs)
                 continue
             if side is None:
                 wl, wr = min(gl, p['gap_cap']), min(gr, p['gap_cap'])
@@ -449,6 +501,7 @@ class LocalPlanner:
         else:
             d, lb, ub = best
         present = {ob.id for ob in obstacles}
+        self.side_lock = {k: sd for k, sd in self.side_lock.items() if k in present}
         self.side = {**{k: sd for k, sd in self.side.items() if k in present},
                      **{ob.id: sd for sd, (_, ob, _) in zip(combo, cand)}}
         self.last_d = d

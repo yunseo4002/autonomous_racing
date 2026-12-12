@@ -4,7 +4,7 @@ spliner_node:
     trajectory: qp            # qp (ADAM III 결정 + QP 경로) / bezier (논문 Bezier 그대로)
     plan.ds: 0.2
     plan.horizon_time: 1.6
-    plan.horizon_min: 6.0
+    plan.horizon_min: 8.0
     plan.horizon_max: 16.0
     plan.car_width: 0.26
     plan.car_length: 0.58
@@ -29,10 +29,16 @@ spliner_node:
     plan.gap_weight: 10.0   # 좁은 쪽 회피 페널티 (0 = 끔)
     plan.gap_inflate: 0.1
     plan.a_dev_max: 5.0
-    plan.a_dev_plan: 7.0
+    plan.a_dev_plan: 5.0
     plan.a_brake: 7.0
     plan.v_min: 1.5
     plan.reanchor_dist: 0.3
     plan.w_0: 500.0
     plan.wall_relax: 0.4    # 좁을 때 장애물 여유보다 벽 여유를 먼저 이 배율로 줄임
     plan.cut_gain: 0.15     # 코너 바깥으로 돌 때 곡률(1/m)당 장애물 여유 추가 [m]
+    plan.sq_speed: 1.0      # 좁은 대각선 통로(회전 장애물 chicane)를 지날 때 속도 상한 [m/s]
+    plan.sq_car_width: 0.31 # 그때 쓰는 차체 폭 (시뮬레이터 충돌 박스) [m]
+    use_scan: true          # 라이다로 장애물 실제 모양(회전된 정사각형) 맞추기
+    scan_offset: 0.27       # base_link 기준 라이다 위치 [m]
+    plan.r_min: 6.0         # 이 거리 안의 장애물은 항상 회피 [m]
+    plan.beta: 2.2          # 이 시간 안에 닿을 장애물도 회피 [s]

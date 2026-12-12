@@ -62,7 +62,7 @@ class LocalPlanner:
             gap_cap=1.0,           # [m] gaps wider than this count as equally good ...
             gap_tie=0.1,           # ... and within this the side nearer the race line wins
             side_hysteresis=0.25,  # [m]
-            decide_pad=0.6,        # [m] stretch added on both sides when judging a gap
+            decide_pad=0.3,        # [m] stretch added on both sides when judging a gap
             decide_inflate=0.15,   # [m] obstacle widened on both sides when judging a gap
             commit_dist=2.0,       # [m] no change of side closer than
             commit_time=0.8,       # [s]   commit_dist + commit_time * v
@@ -79,6 +79,19 @@ class LocalPlanner:
             level_speed=(99.0, 4.0, 2.5),    # speed cap that goes with each level [m/s]
             wall_relax=0.4,        # before shrinking the obstacle margin, shrink the wall margin to this
             cut_gain=0.15,         # [m per 1/m] extra obstacle margin when passing on the outside of a curve
+            return_len=2.5,        # [m] room after an obstacle to get back to the race line
+            # last resort for tight layouts (e.g. two 45 deg rotated cubes forming a forced
+            # chicane): the real obstacle outline (fitted from the lidar) against the car
+            # body turned along the path, so a diagonal gap can be used
+            squeeze=True,
+            sq_car_width=0.31,     # [m] body width of the simulated car (collision box)
+            sq_margins=(0.15, 0.08, 0.04),   # [m] clearance to the obstacle outline, largest first
+            sq_wall=0.06,          # [m] clearance to the track bounds
+            sq_kappa=1.25,         # [1/m] curvature limit (steering limit of the car ~1.3)
+            sq_speed=1.0,          # [m/s] speed cap
+            sq_iters=6,
+            sq_center_width=0.6,   # [m] corridor narrower than this: stay in its middle ...
+            sq_center_w=200.0,     # ... with this weight
         )
         if params:
             p.update(params)
@@ -87,6 +100,7 @@ class LocalPlanner:
         self.side = {}             # obstacle id -> +1 pass left, -1 pass right
         self.last_d = None
         self.last_s0 = 0.0
+        self.sq_prev = None        # (s0, d) of the last squeeze path: warm start
 
     # ------------------------------------------------------------------ helpers
     def _start_state(self, s_car, d_car, epsi):
@@ -105,6 +119,128 @@ class LocalPlanner:
                     d0, d1 = dp0, dp1
         return d0, d1
 
+    # ------------------------------------------------------------------ squeeze
+    def _squeeze(self, s, s_car, d0, combo, cand, lb0, ub0, k_line, kl, H, g, Kc):
+        """Largest clearance (sq_margins, in order) for which the body-aware corridor works."""
+        for m in self.p['sq_margins']:
+            r = self._squeeze_once(s, s_car, d0, combo, cand, lb0, ub0, k_line, kl, H, g, Kc, m)
+            if r is not None:
+                return r
+        return None
+
+    def _squeeze_once(self, s, s_car, d0, combo, cand, lb0, ub0, k_line, kl, H, g, Kc, margin):
+        """Corridor from the obstacle outlines and the car body turned along the path.
+
+        For sample i with centre c_i = (s_i, d_i) and heading psi_i (w.r.t. the track),
+        the body is a rectangle; with m = (-sin psi, cos psi) its lateral normal, passing
+        an outline point q on the left needs  m.c_i - hw >= m.q + margin  for every q that
+        lies along the body (|t.(q - c_i)| <= half length). That is linear in d_i, so the
+        QP stays a QP; psi_i and the along-body test come from the previous iterate
+        (first iterate: a point car through the outlines).
+        """
+        p = self.p
+        tr = self.track
+        n = len(s)
+        rel = s - s_car
+        hl = 0.5 * p['car_length']
+        hw_t = 0.5 * p['sq_car_width']
+        polys = []
+        for side, (_, ob, _) in zip(combo, cand):
+            if getattr(ob, 'poly', None) is None:
+                polys.append((side, None, ob))
+                continue
+            ps, pd = ob.poly
+            polys.append((side, np.stack([tr.ds_signed(ps, s_car), pd], 1), ob))
+        k_lim = np.maximum(p['sq_kappa'], np.abs(kl))
+        A = np.vstack([Kc, -Kc])
+        bvec = np.concatenate([-k_lim - kl, -k_lim + kl])
+        d_guess = None
+        best = None
+        start = 0
+        if self.sq_prev is not None:
+            # warm start from the last squeeze path: without it the iteration could end
+            # differently from cycle to cycle and the path flickered between the
+            # diagonal gap and the blocked fallback (straight into the obstacle)
+            ps0, pdd = self.sq_prev
+            k = tr.ds_signed(s_car, ps0) / p['ds']
+            idx = np.arange(len(pdd))
+            if 0.0 <= k < len(pdd) - 5:
+                d_guess = np.interp(k + np.arange(n), idx, pdd, right=0.0)
+                start = 1
+        for it in range(start, p['sq_iters'] + 1):
+            if d_guess is None:
+                psi = np.zeros(n)
+                hw_i, hl_i = np.zeros(n), np.zeros(n)      # point car
+            else:
+                psi = np.arctan(np.gradient(d_guess, p['ds']))
+                hw_i, hl_i = np.full(n, hw_t), np.full(n, hl)
+            c, sn = np.cos(psi), np.sin(psi)
+            # walls: the corners of the turned body reach further sideways
+            wid = hl_i * np.abs(sn) + hw_i * c
+            hw_box = 0.5 * p['car_width']
+            lb = np.minimum(lb0 + (wid - hw_box) - (p['wall_margin'] - p['sq_wall']), 0.0)
+            ub = np.maximum(ub0 - (wid - hw_box) + (p['wall_margin'] - p['sq_wall']), 0.0)
+            dg = d_guess if d_guess is not None else np.zeros(n)
+            for side, P, ob in polys:
+                if P is None:      # no outline: its box with the smallest box margin
+                    need = hw_box + p['obs_margin'] * p['margin_levels'][-1]
+                    lo = tr.ds_signed(ob.s_start, s_car)
+                    m = (rel >= lo - hl) & (rel <= lo + (ob.s_hi - ob.s_lo) + hl)
+                    if side == 1:
+                        lb[m] = np.maximum(lb[m], ob.d_hi + need)
+                    else:
+                        ub[m] = np.minimum(ub[m], ob.d_lo - need)
+                    continue
+                near = np.nonzero((rel > P[:, 0].min() - 1.0) & (rel < P[:, 0].max() + 1.0))[0]
+                for i in near:
+                    qs, qd = P[:, 0] - rel[i], P[:, 1] - dg[i]
+                    tau = c[i] * qs + sn[i] * qd
+                    sel = np.abs(tau) <= hl_i[i] + margin
+                    if d_guess is None:
+                        sel = np.abs(qs) <= p['ds'] * 0.6
+                    if not sel.any():
+                        continue
+                    lam = -sn[i] * P[sel, 0] + c[i] * P[sel, 1]       # m.q  (relative s)
+                    base = sn[i] * rel[i]
+                    if side == 1:
+                        lb[i] = max(lb[i], (lam.max() + hw_i[i] + margin + base) / c[i])
+                    else:
+                        ub[i] = min(ub[i], (lam.min() - hw_i[i] - margin + base) / c[i])
+            if np.any(lb[2:] > ub[2:]):
+                if best is not None or it == 0:
+                    return best
+                # heading guess still too flat for the gap: steepen it where it conflicts
+                bad = np.nonzero(lb > ub)[0]
+                mid = 0.5 * (lb + ub)
+                dg2 = d_guess.copy()
+                dg2[bad] = mid[bad]
+                d_guess = np.convolve(np.pad(dg2, 2, mode='edge'), np.ones(5) / 5, 'valid')
+                continue
+            # keep to the middle of the tight part of the corridor: the plain cost pulls
+            # the path to the race line, i.e. onto one obstacle corner after the other
+            tight = (ub - lb) < p['sq_center_width']
+            tight[:2] = False
+            Hc, gc = H.copy(), g.copy()
+            mid = 0.5 * (lb + ub)
+            Hc[tight, tight] += 2 * p['sq_center_w']
+            gc[tight] -= 2 * p['sq_center_w'] * mid[tight]
+            lb[0], ub[0] = d0, d0
+            lb[1], ub[1] = -1e6, 1e6
+            d, ok = solve_qp_ineq(Hc, gc, A, bvec, lb, ub)
+            if not ok:
+                if best is not None:
+                    return best
+                # curvature limit not met yet: take the corridor-only solution as the next
+                # heading guess (the body constraints get less strict once it is turned)
+                d_guess = solve_box_qp(Hc, gc, lb, ub)
+                continue
+            d_guess = d
+            if it >= 1:
+                best = (d, lb.copy(), ub.copy())
+                self.sq_prev = (s_car, d.copy())
+                return best
+        return best
+
     # ------------------------------------------------------------------ main
     def plan(self, s_car, d_car, epsi, v_car, obstacles, forced_sides=None, L_min=0.0):
         """forced_sides: {obstacle id: +1 left / -1 right} decided by an outer planner
@@ -113,11 +249,24 @@ class LocalPlanner:
         tr = self.track
         L = np.clip(max(v_car, 1.0) * p['horizon_time'], p['horizon_min'], p['horizon_max'])
         L = max(L, L_min)
+        # an obstacle that starts inside the horizon is planned to its end and back:
+        # a path cut off next to it ended off the race line, and the local planner then
+        # joined it to the race line with a jump (the broken green path in RViz)
+        for ob in obstacles:
+            rel_lo = tr.ds_signed(ob.s_start, s_car)
+            if -1.0 < rel_lo < L:
+                L = max(L, min(rel_lo + (ob.s_hi - ob.s_lo) + 0.5 * p['car_length']
+                               + p['obs_s_pad'] + p['return_len'], p['horizon_max'] + 4.0))
         n = int(L / p['ds']) + 1
         s = s_car + np.arange(n) * p['ds']
         hw = 0.5 * p['car_width']
         lb0 = -tr.interp(tr.d_right, s) + hw + p['wall_margin']
         ub0 = tr.interp(tr.d_left, s) - hw - p['wall_margin']
+        # a tracking controller cuts corners: keep extra distance to the inner wall
+        # (relaxed together with the wall margin, see the levels below)
+        k_w = tr.interp(tr.kappa, s)
+        cut_u = p['cut_gain'] * np.maximum(k_w, 0.0)
+        cut_l = p['cut_gain'] * np.maximum(-k_w, 0.0)
         # the race line was optimised with the car width already, so it must always stay
         # inside the corridor (otherwise apexes close to a wall push the path outwards)
         lb0 = np.minimum(lb0, 0.0)
@@ -187,7 +336,11 @@ class LocalPlanner:
         for rel, ob, seg in cand:
             # judge the gaps over a slightly longer stretch than the obstacle itself, so a
             # small growth of the obstacle later does not turn a gap into a dead end
-            wide = slice(max(seg.start - extra, 0), min(seg.stop + extra, n))
+            # (around the obstacle itself: over its whole padded stretch a narrowing of
+            # the track a metre further on could decide the side, berlin hairpin exit)
+            c0 = int(np.floor(rel / p['ds'])) - extra
+            c1 = int(np.ceil((rel + ob.s_hi - ob.s_lo) / p['ds'])) + extra + 1
+            wide = slice(min(max(c0, 0), n - 1), min(max(c1, 1), n))
             # ... and assume the obstacle may still turn out a bit wider than seen so far
             gl = float(np.min(ub0[wide])) - (ob.d_hi + p['decide_inflate'] + need_full)
             gr = (ob.d_lo - p['decide_inflate'] - need_full) - float(np.max(lb0[wide]))
@@ -201,7 +354,18 @@ class LocalPlanner:
                     side = 1 if abs(ob.d_hi + need_full) <= abs(ob.d_lo - need_full) else -1
                 else:
                     side = 1 if wl > wr else -1
-            elif rel > p['commit_dist'] + p['commit_time'] * v_car:
+            else:
+                # even close to the obstacle: leave a side that is too narrow for the
+                # car's body at all when the other side is open
+                core = s_car + rel + np.linspace(0.0, ob.s_hi - ob.s_lo, 5)
+                fl = float(np.min(tr.interp(tr.d_left, core))) - ob.d_hi
+                fr = ob.d_lo + float(np.min(tr.interp(tr.d_right, core)))
+                closed = p["sq_car_width"] + 0.05
+                own_f, oth_f = (fl, fr) if side == 1 else (fr, fl)
+                if own_f < closed and oth_f >= closed + p["side_hysteresis"]:
+                    side = -side
+            if side is not None and rel > p['commit_dist'] + p['commit_time'] * v_car and \
+                    self.side.get(ob.id) == side:
                 # far enough to change the plan calmly; close to the obstacle a change of
                 # side is never better than squeezing through with smaller margins
                 own, other = (gl, gr) if side == 1 else (gr, gl)
@@ -220,11 +384,19 @@ class LocalPlanner:
         levels += [(sc, sc, False, cap) for sc, cap in zip(p['margin_levels'][1:], p['level_speed'][1:])]
         best = None
         level_cap = 99.0
-        for scale, wscale, use_dev, cap in levels:
+        squeezed = False
+        has_poly = p['squeeze'] and any(getattr(ob, 'poly', None) is not None for _, ob, _ in cand)
+        if has_poly and self.sq_prev is not None:
+            # in the middle of a squeeze: stay on it until the tight group is passed (a
+            # box level found again half way gave a much sharper, faster path)
+            r = self._squeeze(s, s_car, d0, combo, cand, lb0, ub0, k_line, kl, H, g, Kc)
+            if r is not None:
+                best, level_cap, squeezed = r, p['sq_speed'], True
+        for scale, wscale, use_dev, cap in (levels if best is None else []):
             need = hw + p['obs_margin'] * scale
             wall = p['wall_margin'] * wscale
-            lb = np.minimum(lb0 - (p['wall_margin'] - wall), 0.0)
-            ub = np.maximum(ub0 + (p['wall_margin'] - wall), 0.0)
+            lb = np.minimum(lb0 - (p['wall_margin'] - wall) + cut_l * wscale, 0.0)
+            ub = np.maximum(ub0 + (p['wall_margin'] - wall) - cut_u * wscale, 0.0)
             for side, (rel, ob, seg) in zip(combo, cand):
                 tp = taper(rel, ob, seg)
                 # passing on the outside of a curve (obstacle on the inside): a tracking
@@ -244,6 +416,17 @@ class LocalPlanner:
                 best = (d, lb, ub)
                 level_cap = cap
                 break
+
+        if best is None and has_poly:
+            r = self._squeeze(s, s_car, d0, combo, cand, lb0, ub0, k_line, kl, H, g, Kc)
+            if r is not None:
+                best = r
+                level_cap = p['sq_speed']
+                squeezed = True
+        if best is not None and not squeezed:
+            self.sq_prev = None
+        if not has_poly:
+            self.sq_prev = None
 
         blocked = np.zeros(n, bool)
         if best is None:
@@ -288,9 +471,11 @@ class LocalPlanner:
         v = np.minimum(v_line, np.minimum(v_curv, v_dev))
         v = np.minimum(v, level_cap)
         v[blocked] = p['v_min']
+        v_floor = min(p['v_min'], p['sq_speed']) if squeezed else p['v_min']
+        v = np.maximum(v, v_floor)
+        a_br = 0.6 * p['a_brake'] if squeezed else p['a_brake']   # brake early before a squeeze
         for i in range(n - 2, -1, -1):
-            v[i] = min(v[i], np.sqrt(v[i + 1] ** 2 + 2 * p['a_brake'] * seg_len[i]))
-        v = np.maximum(v, p['v_min'])
+            v[i] = min(v[i], np.sqrt(v[i + 1] ** 2 + 2 * a_br * seg_len[i]))
         return dict(s=tr.wrap_s(s), d=d, x=x, y=y, psi=psi, kappa=kappa, v=v,
                     lb=lb, ub=ub, blocked=bool(blocked.any()))
 

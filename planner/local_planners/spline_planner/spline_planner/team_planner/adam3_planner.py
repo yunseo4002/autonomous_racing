@@ -91,6 +91,8 @@ class Adam3Planner:
             return_time=0.8,       # [s] ... plus v * return_time
             eta=1.0, zeta=0.35,    # heading consistency check (eq. 10)
             kappa_max=1.1,
+            car_width_true=0.31,   # [m] body width of the simulated car
+            squeeze_clear=0.025,   # [m] a side narrower than car_width_true + 2x this is closed
             a_dev_plan=7.0,
             reanchor_dist=0.30,
             seg_samples=30,
@@ -436,7 +438,14 @@ class Adam3Planner:
                     # to a new avoidance path was the most common cause of crashes
                     old = self.sides_mem.get(b.id)
                     if old is not None and b.s_lo < p['commit_dist'] + p['commit_time'] * v:
-                        side = old
+                        # ... unless the remembered side has turned out to be too narrow
+                        # for the car at all (an outline fitted later, or a box that grew)
+                        sc = s_car + b.s_c
+                        free = {1: float(tr.interp(tr.d_left, sc)) - b.d_hi,
+                                -1: b.d_lo + float(tr.interp(tr.d_right, sc))}
+                        too_narrow = p['car_width_true'] + 2 * p['squeeze_clear']
+                        if not (free[old] < too_narrow <= free[-old]):
+                            side = old
                     sides[b.id] = side
                 # keep memory of obstacles still seen (a threat can drop out for a cycle)
                 present = {o.id for o in obstacles}

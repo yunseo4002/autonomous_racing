@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'controller = controller.controller_manager:main',
+            'mpc_node = controller.mpc_node:main',
         ],
     },
 )

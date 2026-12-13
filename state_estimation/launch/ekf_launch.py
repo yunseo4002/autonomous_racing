@@ -36,4 +36,12 @@ def generate_launch_description():
             ],
             remappings=[('/odometry/filtered', '/early_fusion/odom'),]
            ),
+        # 구동 명령 기반 오도미터: EKF 속도 입력을 /car_state/odom_GT(시뮬레이터 GT) 대신 이것으로
+        launch_ros.actions.Node(
+            package='state_estimation',
+            executable='cmd_odom_node',
+            name='cmd_odom_node',
+            output='screen',
+           ),
 ])
+

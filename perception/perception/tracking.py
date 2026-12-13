@@ -322,7 +322,7 @@ class StaticDynamic(Node):
 
         ObstacleSD.ttl = 20
         # ObstacleSD.ttl = 5
-        ObstacleSD.min_nb_meas = 10
+        ObstacleSD.min_nb_meas = 4
         # ObstacleSD.min_nb_meas = 10
         
 

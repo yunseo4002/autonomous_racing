@@ -16,21 +16,21 @@ class MPCNode(Node):
         self.DT = 0.1
         self.L = 0.33
         self.max_steer = 0.41
-        self.max_accel = 3.0
+        self.max_accel = 4.0
         self.max_decel = 6.0
-        self.max_speed = 8.0
+        self.max_speed = 9.0
         self.max_dsteer = 3.2
         self.avoid_scale = 0.8
         self.avoid_d = 0.1
         self.v_scale = 1.0
         self.last_delta = 0.0
         self.last_a = 0.0
-        self.Q = np.diag([2.0, 2.0, 1.0, 2.0])
+        self.Q = np.diag([4.0, 4.0, 1.0, 4.0])
         self.Qf = self.Q
         self.Q_avoid = np.diag([4.0, 4.0, 0.5, 2.0])
         self.avoiding = False
         self.R = np.diag([0.01, 0.01])
-        self.Rd = np.diag([0.01, 8.0])
+        self.Rd = np.diag([0.01, 5.0])
 
         self.build_mpc()
 
@@ -81,7 +81,13 @@ class MPCNode(Node):
         idx = int(np.argmin((xs - self.x)**2 + (ys - self.y)**2))
         ref = np.zeros((4, self.N + 1))
 
-        pos = float(idx)
+        # 기준점 전진은 실제 점 사이 거리(호 길이)로 한다 (이 부분 수정: 양윤서).
+        # 회피 경로 점은 레이스라인 s 기준 0.1 m 간격이라, 코너 바깥으로 벗어난 구간에서는
+        # 실제 간격이 0.1*(1+kappa*|d|) 로 길어진다. 인덱스*0.1 로 세면 기준점이 차보다 앞서 가서
+        # MPC 가 회피 경로보다 먼저 코너 안쪽(장애물 쪽)으로 꺾었다. 레이스라인에서는 결과가 같다.
+        seg = np.hypot(np.diff(xs), np.diff(ys))
+        cum = np.concatenate(([0.0], np.cumsum(seg)))
+        dist = cum[idx]
         for k in range(self.N + 1):
             ref[0, k] = xs[idx]
             ref[1, k] = ys[idx]
@@ -89,9 +95,14 @@ class MPCNode(Node):
             ref[3, k] = psis[idx]
 
             v_k = min(vs[idx] * scale, max(self.v, 1.0) + self.max_accel * k * self.DT)
-            pos += v_k * self.DT / 0.1
+            dist += v_k * self.DT
 
-            idx = min(int(round(pos)), len(xs) -1)
+            j = int(np.searchsorted(cum, dist))
+            if j >= len(xs):
+                j = len(xs) - 1
+            elif j > 0 and dist - cum[j - 1] < cum[j] - dist:
+                j -= 1
+            idx = j
 
         for k in range(self.N + 1):
             while ref[3, k] - self.yaw > math.pi:

@@ -10,9 +10,9 @@ spliner_node:
     plan.car_length: 0.58
     plan.wall_margin: 0.26   # 벽 여유
     plan.obs_margin: 0.32   # 장애물 옆 여유 (+ 차폭/2)
-    plan.obs_s_pad: 0.5
-    plan.w_ref: 1.0
-    plan.w_d1: 8.0
+    plan.obs_s_pad: 0.7
+    plan.w_ref: 0.6
+    plan.w_d1: 5.0
     plan.w_d2: 600.0
     plan.v_smooth_ref: 4.0
     plan.kappa_max: 1.1
@@ -28,15 +28,15 @@ spliner_node:
     plan.narrow_width: 1.0   # 장애물-벽 틈이 이보다 좁으면 좁은 쪽
     plan.gap_weight: 10.0   # 좁은 쪽 회피 페널티 (0 = 끔)
     plan.gap_inflate: 0.1
-    plan.a_dev_max: 5.0
+    plan.a_dev_max: 5.5
     plan.a_dev_plan: 5.0
     plan.a_brake: 7.0
     plan.v_min: 1.5
     plan.reanchor_dist: 0.3
     plan.w_0: 500.0
     plan.wall_relax: 0.4    # 좁을 때 장애물 여유보다 벽 여유를 먼저 이 배율로 줄임
-    plan.cut_gain: 0.25     # 코너 바깥으로 돌 때 곡률(1/m)당 장애물 여유 추가 [m]
-    plan.sq_speed: 1.0      # 좁은 대각선 통로(회전 장애물 chicane)를 지날 때 속도 상한 [m/s]
+    plan.cut_gain: 0.4    # 코너 바깥으로 돌 때 곡률(1/m)당 장애물 여유 추가 [m]
+    plan.sq_speed: 2.5      # 좁은 대각선 통로(회전 장애물 chicane)를 지날 때 속도 상한 [m/s]
     plan.sq_car_width: 0.31 # 그때 쓰는 차체 폭 (시뮬레이터 충돌 박스) [m]
     use_scan: true          # 라이다로 장애물 실제 모양(회전된 정사각형) 맞추기
     scan_offset: 0.27       # base_link 기준 라이다 위치 [m]

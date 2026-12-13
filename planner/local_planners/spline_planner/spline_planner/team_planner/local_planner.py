@@ -94,7 +94,7 @@ class LocalPlanner:
                                    #     wide each side of its centre (0.30 cube turned 45 deg):
                                    #     a first, partial lidar view must not open a gap that
                                    #     closes when the full outline is seen        # [m] hysteresis on that width once a side is chosen
-            sq_margins=(0.15, 0.08, 0.04),   # [m] clearance to the obstacle outline, largest first
+            sq_margins=(0.22, 0.12, 0.06),   # [m] clearance to the obstacle outline, largest first
             sq_wall=0.06,          # [m] clearance to the track bounds
             sq_kappa=1.25,         # [1/m] curvature limit (steering limit of the car ~1.3)
             sq_speed=1.0,          # [m/s] speed cap

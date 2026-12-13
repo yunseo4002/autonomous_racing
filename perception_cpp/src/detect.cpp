@@ -5,6 +5,7 @@
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <f110_msgs/msg/wpnt_array.hpp>
@@ -60,8 +61,9 @@ public:
   //           .automatically_declare_parameters_from_overrides(true))
   : rclcpp::Node("detection")
   {
-    tf_buffer_   = std::make_shared<tf2_ros::Buffer>(this->get_clock());
-    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    // 라이다 점의 지도 좌표 변환에 TF(map <- car_state/laser)를 쓰지 않는다.
+    // 시뮬레이터가 보내는 그 TF는 실제 차 자세(ground truth)이므로, 대신 파티클 필터가
+    // 추정한 /car_state/pose 와 라이다 장착 위치(차 기준 앞쪽 laser_offset)로 변환한다.
     // QoS (latched equiv)
     rclcpp::QoS latched_qos(1);
     latched_qos.transient_local();
@@ -84,6 +86,10 @@ public:
     max_obs_size_ = this->declare_parameter<double>("max_obs_size", 0.5);
     max_viewing_distance_ = this->declare_parameter<double>("max_viewing_distance", 9.0);
     boundaries_inflation_ = this->declare_parameter<double>("boundaries_inflation", 0.1);
+    // 라이다가 차 중심(base_link)에서 앞쪽으로 떨어진 거리 [m] (sim.yaml scan_distance_to_base_link)
+    laser_offset_ = this->declare_parameter<double>("laser_offset", 0.27);
+    // 스캔 시각과 자세 시각 차이 보정 한계 [s]
+    max_pose_dt_ = this->declare_parameter<double>("max_pose_dt", 0.1);
 
     // 동적 파라미터 콜백
     param_cb_handle_ = this->add_on_set_parameters_callback(
@@ -97,6 +103,11 @@ public:
       "/global_waypoints", 10, std::bind(&DetectNode::path_cb, this, _1));
     frenet_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
       "/car_state/frenet/odom", 10, std::bind(&DetectNode::frenet_cb, this, _1));
+    // 파티클 필터 추정 자세 / 속도 (GT 아님)
+    pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+      "/car_state/pose", 10, std::bind(&DetectNode::pose_cb, this, _1));
+    odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      "/car_state/odom", 10, std::bind(&DetectNode::odom_cb, this, _1));
 
     // 발행
     breakpoints_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/perception/breakpoints_markers", 5);
@@ -204,6 +215,48 @@ private:
     boundaries_pub_->publish(m);
   }
 
+  // pose_cb 함수는 양윤서 담당 (TF 대신 파티클 필터 자세 사용)
+  void pose_cb(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+    if (!msg) return;
+    const auto &q = msg->pose.orientation;
+    pose_x_ = msg->pose.position.x;
+    pose_y_ = msg->pose.position.y;
+    pose_yaw_ = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    pose_stamp_ = rclcpp::Time(msg->header.stamp);
+    have_pose_ = true;
+  }
+
+  // odom_cb 함수는 양윤서 담당
+  void odom_cb(const nav_msgs::msg::Odometry::SharedPtr msg) {
+    if (!msg) return;
+    odom_v_ = msg->twist.twist.linear.x;
+    odom_w_ = msg->twist.twist.angular.z;
+  }
+
+  // pose_to_laser_tf_ 함수는 양윤서 담당
+  // 스캔 시각의 라이다 자세(map <- laser)를 파티클 필터 자세로 만든다.
+  // 자세와 스캔 시각이 다르면 현재 속도·각속도로 그 차이(최대 max_pose_dt)만큼 앞뒤로 옮긴다.
+  std::optional<geometry_msgs::msg::TransformStamped> pose_to_laser_tf_(
+      const builtin_interfaces::msg::Time &scan_stamp) {
+    if (!have_pose_) return std::nullopt;
+    double dt = (rclcpp::Time(scan_stamp) - pose_stamp_).seconds();
+    if (!std::isfinite(dt)) dt = 0.0;
+    dt = std::max(-max_pose_dt_, std::min(max_pose_dt_, dt));
+    const double yaw = pose_yaw_ + odom_w_ * dt;
+    const double ym  = pose_yaw_ + 0.5 * odom_w_ * dt;
+    const double x = pose_x_ + odom_v_ * std::cos(ym) * dt + laser_offset_ * std::cos(yaw);
+    const double y = pose_y_ + odom_v_ * std::sin(ym) * dt + laser_offset_ * std::sin(yaw);
+    geometry_msgs::msg::TransformStamped tr;
+    tr.header.frame_id = "map";
+    tr.header.stamp = scan_stamp;
+    tr.transform.translation.x = x;
+    tr.transform.translation.y = y;
+    tr.transform.translation.z = 0.0;
+    tf2::Quaternion q; q.setRPY(0.0, 0.0, yaw);
+    tr.transform.rotation = tf2::toMsg(q);
+    return tr;
+  }
+
   void frenet_cb(const nav_msgs::msg::Odometry::SharedPtr msg) {
     if (!msg) return;
     car_s_ = (float)msg->pose.pose.position.x;
@@ -221,39 +274,12 @@ private:
     }
     last_scan_stamp_ = scan_->header.stamp;
 
-    // ============================== TF 조회 (스캔 시각 우선, 실패 시 최신으로 재시도) ==============================
-    std::optional<geometry_msgs::msg::TransformStamped> tr;  // 비어 있으면 downstream에서 알아서 처리
-
-    // 1) 스캔 시각으로 시도
-    try {
-      auto tr_scan = tf_buffer_->lookupTransform(
-        "map",
-        scan_->header.frame_id,
-        rclcpp::Time(scan_->header.stamp),                 // 스캔 타임스탬프
-        rclcpp::Duration::from_seconds(0.3)                // 타임아웃
-      );
-      tr = tr_scan;
-    } catch (const tf2::TransformException &e) {
-      RCLCPP_WARN_THROTTLE(
-        this->get_logger(), *this->get_clock(), 1000,
-        "[TF] map <- %s @ scan stamp failed: %s. Retrying with latest...",
-        scan_->header.frame_id.c_str(), e.what());
-
-      // 2) 최신 시각으로 재시도
-      try {
-        auto tr_latest = tf_buffer_->lookupTransform(
-          "map",
-          scan_->header.frame_id,
-          tf2::TimePointZero,                               // 최신
-          tf2::durationFromSec(0.3)                         // 타임아웃
-        );
-        tr = tr_latest;
-      } catch (const tf2::TransformException &e2) {
-        RCLCPP_ERROR_THROTTLE(
-          this->get_logger(), *this->get_clock(), 1000,
-          "[TF] Latest transform also failed map <- %s: %s",
-          scan_->header.frame_id.c_str(), e2.what());
-      }
+    // 라이다 자세: TF(시뮬레이터 GT) 대신 파티클 필터 추정 자세로 계산 (pose_to_laser_tf_)
+    std::optional<geometry_msgs::msg::TransformStamped> tr = pose_to_laser_tf_(scan_->header.stamp);
+    if (!tr) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+        "[detect] /car_state/pose 를 아직 받지 못해 장애물 검출을 건너뜀");
+      return;
     }
 
     const auto clusters = segment_laser_points_(scan_, tr);
@@ -527,6 +553,8 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Subscription<f110_msgs::msg::WpntArray>::SharedPtr glb_wpnts_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr frenet_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr breakpoints_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr boundaries_pub_;
   rclcpp::Publisher<f110_msgs::msg::ObstacleArray>::SharedPtr raw_obstacles_pub_;
@@ -534,9 +562,6 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
 
-  // TF
-  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
-  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
 
   // 스캔/메타
   sensor_msgs::msg::LaserScan::SharedPtr scan_;
@@ -551,6 +576,13 @@ private:
   std::vector<float> s_array_, d_right_, d_left_;
   float smallest_d_{0.f}, biggest_d_{0.f};
   float car_s_{0.f};
+
+  // 파티클 필터 자세 (TF 대체)
+  double laser_offset_{0.27}, max_pose_dt_{0.1};
+  bool have_pose_{false};
+  double pose_x_{0.0}, pose_y_{0.0}, pose_yaw_{0.0};
+  rclcpp::Time pose_stamp_{0, 0, RCL_ROS_TIME};
+  double odom_v_{0.0}, odom_w_{0.0};
 };
 
 int main(int argc, char** argv) {
@@ -562,3 +594,4 @@ int main(int argc, char** argv) {
   rclcpp::shutdown();
   return 0;
 }
+

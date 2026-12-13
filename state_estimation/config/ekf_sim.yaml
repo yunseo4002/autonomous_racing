@@ -76,7 +76,8 @@ ekf_filter_node:
 # sensor_msgs/Imu). To add an input, simply append the next number in the sequence to its "base" name, e.g., odom0,
 # odom1, twist0, twist1, imu0, imu1, imu2, etc. The value should be the topic name. These parameters obviously have no
 # default values, and must be specified.base_link → laser 관계를 /tf_static 또는 URDF로 명확히 지정
-        odom0: /car_state/odom_GT
+        # odom0: /car_state/odom_GT   # 시뮬레이터 GT 속도 -> 주행 중 사용 금지라 아래로 교체
+        odom0: /car_state/cmd_odom    # 구동 명령 기반 오도미터 (cmd_odom_node)
 
 # Each sensor reading updates some or all of the filter's state. These options give you greater control over which
 # values from each measurement are fed to the filter. For example, if you have an odometry message as input, but only
